@@ -152,6 +152,45 @@ _half = ('<tool_call>[{"name": "a", "arguments": {"x": 1}}, '
 ck("a batch with one undecodable member runs NOTHING",
    parse_tool_calls(_half) == [], str(parse_tool_calls(_half)))
 
+# ── SINGLE QUOTES / TRAILING COMMA IN THE JSON-BODIED WRAPPER ──
+# e124043 made the <tool …> arg body tolerate a model's single quotes and
+# trailing comma, but the JSON-bodied <tool_call>{…}</tool_call> wrapper —
+# where the NAME lives inside the body — still used strict json.loads to pull
+# the name out. A body with either slip left the wrapper un-rewritten, so
+# TOOL_TAG_RE (which needs `<tool ` + attrs or `>`, not `<tool_call`) matched
+# nothing: the entire call was dropped silently, the loop ran nothing, and the
+# turn ended on a promise. The repair is the same _loads_lenient the arg path
+# already gets, applied only after both strict passes fail.
+_sq = "<tool_call>{'name': 'run', 'arguments': {'command': 'id',}}</tool_call>"
+_c = parse_tool_calls(_sq)
+ck("a single-quoted + trailing-comma JSON body is no longer dropped",
+   len(_c) == 1 and _c[0].name == "run"
+   and _c[0].args.get("command") == "id", str([(x.name, x.args) for x in _c]))
+
+_sqn = "<tool_call>run\n{'command': 'id',}</tool_call>"
+_c = parse_tool_calls(_sqn)
+ck("…and the name-then-JSON shape with the same slip parses too",
+   len(_c) == 1 and _c[0].name == "run"
+   and _c[0].args.get("command") == "id", str([(x.name, x.args) for x in _c]))
+
+_sqa = ("<tool_call>[{'name': 'run', 'arguments': {'command': 'id'}}, "
+        "{'name': 'system_info', 'arguments': {}}]</tool_call>")
+_c = parse_tool_calls(_sqa)
+ck("…and a single-quoted ARRAY batch yields both calls in order",
+   [x.name for x in _c] == ["run", "system_info"],
+   str([(x.name, x.args) for x in _c]))
+
+_squ = "<tool_call>{'name': 'system_info', 'arguments': {}}"
+_c = parse_tool_calls(_squ)
+ck("…and an UNCLOSED single-quoted body still parses",
+   len(_c) == 1 and _c[0].name == "system_info", str(_c))
+
+# COUNTER-PROPERTY: the lenient repair must not turn prose into a call. A dict
+# literal mentioned in a sentence, with no <tool_call> wrapper, stays prose.
+ck("a bare dict literal in prose is NOT executed as a call",
+   parse_tool_calls("I would call it with {'name': 'run'} but won't here.")
+   == [])
+
 # The <arg_key> dialect must be untouched by all of the above — and in
 # particular a file body must still be treated as TEXT, not re-decoded.
 _wf = ('<tool_call>write_file\n<arg_key>path</arg_key>\n'

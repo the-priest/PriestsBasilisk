@@ -9,6 +9,8 @@ __pycache__/
 backups/
 .idea/
 .vscode/
+.pytest_cache/
+.ruff_cache/
 
 # Build artefacts (PyInstaller, and `python3 -m build` for the PyPI wheel)
 build/
@@ -25,3 +27,8 @@ venv/
 *.pkg.tar.xz
 SHA256SUMS
 PriestsBasilisk-*.zip
+
+# Local operator secrets and config - NEVER commit an API key.
+# This file holds every provider's key in plaintext.
+settings.json
+.env

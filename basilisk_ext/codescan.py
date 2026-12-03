@@ -501,8 +501,15 @@ def _first_cve(*vals: Any) -> Optional[str]:
 
 def _parse_semgrep(data: Any) -> List[Dict[str, Any]]:
     out = []
-    results = data.get("results", []) if isinstance(data, dict) else []
+    # `.get("results") or []`, not `.get("results", [])`: a scanner that emits
+    # `{"results": null}` (a clean run, or an errored one) has the key PRESENT,
+    # so the default never fires and the old form handed `None` to the for-loop
+    # — turning a 0-finding scan into "parse failed". Elements are dict-guarded
+    # for the same reason the SCA parsers are: a truncated JSONL line is not.
+    results = (data.get("results") or []) if isinstance(data, dict) else []
     for r in results:
+        if not isinstance(r, dict):
+            continue
         extra = r.get("extra", {}) or {}
         meta = extra.get("metadata", {}) or {}
         out.append(_f(
@@ -523,8 +530,10 @@ def _parse_semgrep(data: Any) -> List[Dict[str, Any]]:
 
 def _parse_bandit(data: Any) -> List[Dict[str, Any]]:
     out = []
-    results = data.get("results", []) if isinstance(data, dict) else []
+    results = (data.get("results") or []) if isinstance(data, dict) else []
     for r in results:
+        if not isinstance(r, dict):
+            continue
         out.append(_f(
             "bandit",
             severity=r.get("issue_severity", "info"),
@@ -542,8 +551,11 @@ def _parse_bandit(data: Any) -> List[Dict[str, Any]]:
 
 def _parse_gitleaks(data: Any) -> List[Dict[str, Any]]:
     out = []
-    rows = data if isinstance(data, list) else data.get("findings", []) if isinstance(data, dict) else []
+    rows = (data if isinstance(data, list)
+            else (data.get("findings") or []) if isinstance(data, dict) else [])
     for r in rows:
+        if not isinstance(r, dict):
+            continue
         out.append(_f(
             "gitleaks",
             severity="high",  # a live secret is high by default
@@ -587,19 +599,40 @@ def _parse_trufflehog(data: Any) -> List[Dict[str, Any]]:
 
 def _parse_osv(data: Any) -> List[Dict[str, Any]]:
     out = []
-    results = data.get("results", []) if isinstance(data, dict) else []
+    results = (data.get("results") or []) if isinstance(data, dict) else []
     for res in results:
+        if not isinstance(res, dict):
+            continue
         src = (res.get("source", {}) or {}).get("path")
         for pkg in res.get("packages", []) or []:
             p = pkg.get("package", {}) or {}
             name, ver = p.get("name"), p.get("version")
             for v in pkg.get("vulnerabilities", []) or []:
+                # OSV severity is fiddly: severity[].score is usually a CVSS
+                # *vector* string ("CVSS:3.1/AV:N/..."), which _norm_sev cannot
+                # bucket → it would fall through to "info" and bury a critical
+                # CVE. So prefer the curated word from database_specific
+                # (GHSA), then osv-scanner's numeric per-group max_severity,
+                # then any bare-number score, and only then "info".
                 sev = "info"
-                for s in v.get("severity", []) or []:
-                    sev = _norm_sev(s.get("score"))
                 ds = (v.get("database_specific", {}) or {}).get("severity")
                 if ds:
                     sev = _norm_sev(ds)
+                if sev == "info":
+                    for g in pkg.get("groups", []) or []:
+                        if v.get("id") in (g.get("ids") or []):
+                            ms = g.get("max_severity")
+                            if ms not in (None, "", "-1"):
+                                cand = _norm_sev(ms)
+                                if cand != "info":
+                                    sev = cand
+                                    break
+                if sev == "info":
+                    for s in v.get("severity", []) or []:
+                        cand = _norm_sev(s.get("score"))
+                        if cand != "info":
+                            sev = cand
+                            break
                 fixed = None
                 for aff in v.get("affected", []) or []:
                     for rng in aff.get("ranges", []) or []:
@@ -623,10 +656,53 @@ def _parse_osv(data: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def _parse_grype(data: Any) -> List[Dict[str, Any]]:
+    """grype's schema is nothing like trivy's: findings live under top-level
+    `matches[]`, each with `vulnerability` + `artifact`. Routing grype JSON
+    through the trivy parser (which reads `Results[]`) silently dropped every
+    finding while still reporting ok:true — a vulnerable image read as clean."""
+    out = []
+    matches = (data.get("matches") or []) if isinstance(data, dict) else []
+    for m in matches:
+        if not isinstance(m, dict):
+            continue
+        vuln = m.get("vulnerability", {}) or {}
+        art = m.get("artifact", {}) or {}
+        vid = vuln.get("id")
+        name = art.get("name")
+        fvers = (vuln.get("fix", {}) or {}).get("versions") or []
+        fixed = fvers[0] if fvers else None
+        path = None
+        for loc in art.get("locations", []) or []:
+            if isinstance(loc, dict) and loc.get("path"):
+                path = loc["path"]
+                break
+        out.append(_f(
+            "grype",
+            severity=vuln.get("severity", "info"),
+            title=(vuln.get("description") or vid or "")[:200],
+            file=path,
+            rule=vid,
+            package=name,
+            version=art.get("version"),
+            fixed=fixed,
+            cve=_first_cve(vid),
+            description=(vuln.get("description") or "")[:500],
+            fix=(f"Upgrade {name} to {fixed} or later." if fixed and name
+                 else ("Upgrade to a fixed release." if fixed
+                       else "No fixed version published yet.")),
+            refs=[u for u in (vuln.get("urls") or []) if u][:5]
+                 or ([vuln["dataSource"]] if vuln.get("dataSource") else []),
+        ))
+    return out
+
+
 def _parse_trivy(data: Any) -> List[Dict[str, Any]]:
     out = []
-    results = data.get("Results", []) if isinstance(data, dict) else []
+    results = (data.get("Results") or []) if isinstance(data, dict) else []
     for res in results:
+        if not isinstance(res, dict):
+            continue
         target = res.get("Target")
         for v in res.get("Vulnerabilities", []) or []:
             out.append(_f(
@@ -650,7 +726,10 @@ def _parse_trivy(data: Any) -> List[Dict[str, Any]]:
 def _parse_pip_audit(data: Any) -> List[Dict[str, Any]]:
     out = []
     # newer: {"dependencies":[{name,version,vulns:[...]}]}; older: [ {...} ]
-    deps = data.get("dependencies") if isinstance(data, dict) else data
+    # Fall back to [] for a non-dict, non-list top level (a bare number/string
+    # from a truncated or error payload) rather than iterating it and raising.
+    deps = (data.get("dependencies") if isinstance(data, dict)
+            else data if isinstance(data, list) else [])
     for d in deps or []:
         if not isinstance(d, dict):
             continue
@@ -709,7 +788,8 @@ def _parse_npm_audit(data: Any) -> List[Dict[str, Any]]:
 
 def _parse_retire(data: Any) -> List[Dict[str, Any]]:
     out = []
-    rows = data.get("data", []) if isinstance(data, dict) else data
+    rows = (data.get("data") if isinstance(data, dict)
+            else data if isinstance(data, list) else [])
     for entry in rows or []:
         if not isinstance(entry, dict):
             continue
@@ -756,7 +836,7 @@ _PARSERS = {
     "semgrep": _parse_semgrep, "bandit": _parse_bandit,
     "gitleaks": _parse_gitleaks, "trufflehog": _parse_trufflehog,
     "osv-scanner": _parse_osv, "osv": _parse_osv,
-    "trivy": _parse_trivy, "grype": _parse_trivy,  # grype JSON differs; trivy is the common case
+    "trivy": _parse_trivy, "grype": _parse_grype,  # distinct schemas — see _parse_grype
     "pip-audit": _parse_pip_audit, "pip_audit": _parse_pip_audit,
     "npm": _parse_npm_audit, "npm-audit": _parse_npm_audit,
     "retire": _parse_retire, "retirejs": _parse_retire,

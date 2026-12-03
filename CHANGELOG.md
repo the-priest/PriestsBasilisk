@@ -1,3 +1,373 @@
+# v1.2.3.0
+
+**The leashed-mode release: reads that are not cut short, a gate that stops
+blocking ordinary work, nine themes, keyboard mode switching, and a running
+cost readout. Plus the bugs a deep pass over every file turned up.**
+
+## Reads stopped being cut short
+
+- **The 6,000-character cap was never actually lifted.** `tool_web_read`'s
+  signature default had been raised to 24,000, but the dispatch table called
+  `self._web_read_gated(url, _safe_int(a.get("max_chars", 6000), 6000))` — so
+  every page still came back cut at ~6,000 characters and the model kept
+  reporting "I could only read the first ~6,000 of 16,188 characters". A
+  default is only a default for callers that omit the argument, and this one
+  never did. Three call sites fixed (the dispatch entry, the research path at
+  14,000, and `workspace_read_many`). `tests/test_readcaps.py` tests the CALL
+  SITES rather than the defaults, because that is where it hid.
+- **An attached file is a read path too.** The paperclip read 40,000 bytes —
+  half of `tool_read_file`'s own 80,000 default, passed explicitly — and said
+  nothing about the cut, so a 120 KB source file arrived as its first 40 KB
+  inside a fenced block headed `[attached: /path]` and the model reasoned
+  about a third of a file believing it had all of it. Now 200 KB, and a
+  truncated attachment announces itself in the message body and in the toast.
+- **A capped repo import announces that it is partial.** Both import paths
+  stop at a hard cap (40,000 files / 2 GB) and both returned `ok: True` with a
+  soft note, so a 50,001-file archive became a 40,000-file workspace that
+  looked complete — and the model, searching a tree that is missing 10,001
+  files, reports code as absent from the repo. Now flagged `truncated` with a
+  note that says so in the words the model acts on, the entries never examined
+  are counted rather than represented by the single line that tripped the cap,
+  and the directory walk stops at the cap instead of carrying on through the
+  whole tree. A refusal also names its reason: "archive contained no
+  extractable files" reads as "the zip was empty", so an archive refused for
+  zip slip or a compression ratio looked like a broken download.
+- **A capped search and a capped scan say the scan stopped early.**
+  `workspace_search` returns at the match cap, which means it also stops
+  SCANNING: with 6,000 matches across 300 files it reported "count: 120,
+  files_scanned: 6" and a bare `truncated: true` — so the model reads 120 as
+  the total and, worse, treats the 294 files it never opened as clean. Both
+  `zday_scan` modes had the same hole at their 4,000-file cap, where a
+  12,000-file tree came back "4,000 scanned, 12 findings" and read as a clean
+  bill of health. All three now count what they never looked at and say, in
+  the words the model acts on, that absence here is not absence in the tree.
+- **Truncated output says it was truncated, everywhere it is shown** — the
+  web-read note names the total and how to get the rest, a cut file inside
+  `read_many` carries a `[CUT: ...]` marker in its own content, and an
+  incomplete workspace read is marked `[INCOMPLETE: ...]`.
+
+## The gate stopped blocking ordinary work
+
+- **foresight no longer refuses routine development.** `rm -rf node_modules`,
+  `rm -rf ./build`, `rm -rf ~/project/dist` and the rest of the daily cleanup
+  are allowed; the home-directory and filesystem roots are still refused. The
+  git rules were narrowed to the two that matter (a bare `--force` push and
+  `clean -x`). `kill -9`, `chown` on a project tree and `passwd` no longer
+  trip rules written for something else.
+- **Downloads work.** `curl -fsSL https://.../install.sh | bash` is a
+  redirection with an explanation rather than a wall; a decoder piped into a
+  shell (`base64 -d | sh`) is still refused. 115 ordinary developer commands
+  are pinned as plain-allowed.
+- **The engagement scope gate was removed** as an execution gate. Scope is
+  still recorded for the report (`scope_set` / `scope_show`) and still shapes
+  the write-up; it no longer refuses commands. The destructive floor and the
+  self-tamper guard are unchanged and still fire in both modes.
+- `chown` is refused only on a critical directory ITSELF, not on anything
+  beneath one.
+
+## The desktop
+
+- **Nine themes**, picked in Settings → Appearance: ember (the original
+  clay/coral), violet, midnight, abyss, rose, venom, brass, slate and forest.
+  Each is black-first with a single colour through it. The whole stylesheet is
+  retinted algorithmically — every panel, border, glow and popover — rather
+  than a listed palette of fourteen colours over a sheet that holds 250 hex
+  values and 928 rgba values, which is why the first attempt changed almost
+  nothing on screen. Pinned by 363 assertions, including that each theme's
+  black ladder stays monotonic (relative luminance is not HSL lightness:
+  blue at 7% and green at 72% are the same L) and that each retinted sheet is
+  still VALID CSS — same selectors, same property names, same brace, paren and
+  declaration counts as the base, every hex a legal length, every rgba() in
+  range, no declaration left without a value, ASCII throughout. GTK's parser
+  does not fail loudly: one malformed value and it drops the rest of the sheet
+  from that point and the app renders in stock Adwaita, which looks exactly
+  like a theme that did nothing.
+- **Tab** toggles the agent; **Shift+Tab** switches leashed/unleashed. Both
+  work from the composer and from anywhere in the window.
+- **A token/cost chip** beside the composer: tokens in and out and the dollar
+  figure for THIS chat, taken from the provider's own usage report rather than
+  estimated from characters. The usage chunk arrives with an empty `choices`
+  list, so it is read before the "no choices, skip" branch — the one line that
+  silently disables the whole feature. A turn the provider did not meter counts
+  as unknown, not as free, and the chip marks an incomplete total with a `+`.
+  Totals are kept in a bounded JSON sidecar, so "per chat, not per process"
+  survives closing the app — it did not, and every chat read zero on the next
+  launch. Prices are editable in Settings -> Display -> Token pricing.
+- The theme setting was being deleted on every load (`_migrate_settings`
+  popped it), so the picker reset at every restart.
+
+## Tool calling
+
+- A call whose JSON has a **trailing comma or single quotes** no longer loses
+  its arguments: the lenient loader gained an `ast.literal_eval` stage
+  (literals only — nothing executes).
+- **A scalar the model wrapped in an array** is unwrapped. A hostile-type
+  sweep of all 157 tools found 18 that raised `AttributeError` on
+  `{"url": ["https://x"]}` — `(url or "").strip()` with a list in `url`. Done
+  once at the dispatch choke point, and only where the implementation's own
+  signature annotates that parameter `str`, the list holds one item and that
+  item is a scalar.
+- **The printed-URL recovery no longer fires on a delivered answer**, so a
+  reply that merely mentions a URL is not turned into a second fetch, and
+  `web_read` does not run twice for one question.
+- `webshield` no longer lets a page close its own quarantine envelope: a
+  `</tool_result>` inside fetched text is stripped along with the rest of the
+  tool-channel tags.
+- `headroom` reported `enabled: False` when the compression pass had simply
+  found nothing worth crushing.
+
+## The leashed prompt described a machine with gates it does not have
+
+Two statements in the system prompt were false, and each cost a capability
+with no gate involved:
+
+- **Section (1c) shipped the UNLEASHED web rule in both modes.** A leashed
+  session was told that reading GitHub, Stack Exchange, Wikipedia or
+  exploit-db needed a one-tap operator approval. The code reads any public URL
+  directly while leashed — the approval only exists while unleashed. A model
+  that believes it needs permission asks for it (there is nothing to ask),
+  announces it cannot read the page, or quietly answers from memory instead of
+  reading the primary source, which is the exact failure the web tools exist
+  to prevent. The section is now mode-aware (swapped by exact text, asserted
+  at import, pinned in both modes by `tests/test_persona.py`).
+- **The installer rule said piping a download into a shell was "refused at the
+  primitive".** It stopped being true when that refusal became a redirection:
+  `curl -fsSL URL | bash` runs. The prompt now says so, still prefers
+  fetch-read-run for a script you have no reason to trust, and still names the
+  one shape that IS refused — a decoder piped into a shell. The test asserts
+  the claim against the real gate rather than against itself.
+
+`list_apps` was documented as taking `filter` while its parameter is
+`filter_text`, and it worked only because both dispatch entries spelled the
+fallback out inline. The validator meanwhile refused the correct spelling with
+"received only unknown argument(s) ['filter_text']". The accepted-argument
+check now also accepts any name the implementation really takes and any alias
+target, so prose drifting can no longer make the validator reject a correct
+call.
+
+## What a turn costs
+
+- **Memory recall was querying the clock.** The host appends a volatile block
+  as the last message of every request — `Right now: <date>, <time>…` — with
+  role `user`, so it stays outside the cacheable prefix. `_latest_user_text`
+  walked the list backwards for the newest user message, skipping tool-result
+  envelopes "to recall on real user intent", and landed on that clock **every
+  time**. So relevance-scoped recall searched the memory store for "Right now
+  Thursday October local time Host User" on every single turn and never once
+  ran against what the operator actually asked. The feature stored memories
+  diligently and queried them with a timestamp. It now skips the volatile
+  block too; a question about pacman recalls the pacman memory instead of
+  nothing.
+- **The recall block sat in front of the entire history, which turned off
+  prompt caching.** It was spliced in at index 1, "right after the system
+  message". The block is rebuilt from the latest user turn, so it changes
+  whenever the conversation moves on — and a prefix cache stops at the first
+  differing byte, so every token behind it was re-billed at the fresh rate.
+  Measured on a realistic request: **50.7% of it cacheable before, 99.7%
+  after**. The shipped default model bills $0.13/M fresh against $0.028/M
+  cached, and across a 40-turn session a live prefix cache is the difference
+  between $0.141 and $0.034 — **4.1×**. The host had already solved this for
+  the clock and said so one line above the call site ("so everything above
+  them stays byte-identical between turns and gets served from the provider's
+  prefix cache"); the recall block then went in at the front and undid it. It
+  is appended at the end now, which also puts the memories next to the turn
+  they are about instead of 30,000 tokens upstream.
+
+## The readout you could not read
+
+- **The cost chip was styled to be ignored, and became invisible.** It shipped
+  at 12px in the dim ink (`#8e8c88`) under a comment calling it "deliberately
+  quiet — reference, not a control". That reasoning was wrong about what the
+  thing is: it is a number the operator actively watches while a job runs.
+  And 12px was not 12px. This stylesheet is authored in px that `_scale_css`
+  multiplies by the detected UI scale, which is **0.7 on a desktop monitor** —
+  so the chip rendered at about 8px while the message text beside it rendered
+  at 21px. It is now sized against `.msg-assistant` rather than against a
+  round number: 22px, which lands near 15px on the same screen — clearly
+  legible, still visibly secondary to the message text — in the full-contrast
+  ink, bold, in a pill with room for it. Still monospace, because the number
+  changes every turn and a proportional font makes it jitter sideways, and
+  still built from palette values, so all nine themes re-tint it.
+  `tests/test_spend.py` pins the RATIO to the message text, not an absolute
+  size, because the ratio is what decides whether it can be read.
+- **The UI-scale rewriter read a decimal as the digits after the dot.**
+  `_PX_RE` was `(\d+)px`, which in `0.8px` matches only the `8` — so
+  `_scale_css` treated a 0.8px hairline as EIGHT pixels, scaled that, and
+  pasted the result back after the `0.`, producing `0.12px` at a 1.5 scale. A
+  7× shrink, in the wrong direction. `10.5px` grew by 0.3px instead of 50% for
+  the same reason. Seven values in the sheet were affected, and only at a
+  ui_scale other than 1.0 — which is why nothing caught it: every test ran at
+  1.0, where `_scale_css` returns early and the regex never runs. It now reads
+  the whole number, leaves anything at or below 2px exactly as written (the
+  hairline rule, which now genuinely covers 0.5px and 1.4px instead of
+  mangling them), and keeps an integer an integer. Found while checking
+  whether the bigger chip's own `0.2px` letter-spacing would survive scaling —
+  it did, but only by luck.
+
+## One tag, read by four things, right only by accident
+
+- **A batched tool result lost its "never compress this" protection, and
+  whether it did depended on the order of the batch.** The host runs read-only
+  tools in parallel and feeds one combined envelope, tagged `[tool: name]` so
+  the compressor knows what produced it. The tag was derived by splitting the
+  batch's combined label at its first colon, so `system_info + read_file: ~/a.py`
+  yielded `"system_info + read_file"` — not a tool name. headroom's skip list
+  (web_read, web_search, read_file, workspace_read, cve_lookup: readers whose
+  entire value is verbatim content) therefore never matched, and a batched
+  `read_file` was compressed to a few hundred characters. It only happened when
+  the batch's first member took no argument. `read_file` is in the fast path, so
+  this was live, not theoretical. The envelope now names every tool in the
+  batch and any one of them on the skip list protects the whole block.
+- **A batch that changed state was recorded as read-only.**
+  `_action_changes_state` split the same combined label the same way, so
+  fourteen state-changing tools that can be batched (loot_record, asset_record,
+  scope_set, submit_flag, oracle_arm, report_findings, verify_solve and the
+  rest) came back False. The repeat guard reads that flag to tell "verify,
+  verify, verify with nothing changing" from "edit, verify, edit, verify", so a
+  state change it could not see was a legitimate next step it might refuse.
+- Two more consumers of the same single name — the web-result capture the
+  follow-through gate reads, and the verifier verdict — now read the whole
+  list. Neither was live (no web or verify tool is currently batchable); the
+  seam is closed while it is cheap, because a gate that fails open fails on
+  exactly the turn it exists to catch. The solo path also clears the batch list
+  now, so a batch whose result never arrived cannot tag the next call.
+- **A sandboxed script's output was cut at 20,000 characters with nothing to
+  say so**, so a traceback or a summary line past the cap did not exist as far
+  as the model was concerned, and the last visible line read as the end of the
+  run. Marked inside the stream, where a reader of the stream will see it.
+- `tests/test_plangate.py` read a fixed 6,000-character window of
+  `_feed_tool_result` under a comment warning that an earlier 4,000 "only just"
+  reached a block at 3,804 and would fail when a neighbour grew. It did exactly
+  that. It reads to the end of the method now, and the "only one call site"
+  check counts call sites instead of one literal argument spelling.
+- **A 338 KB diff came back as 120,000 characters that simply stopped.**
+  `workspace_diff` cut mid-hunk with no marker, so a model writing a commit
+  message or deciding whether an edit was complete read what it could see as
+  the whole change. Now flagged, with the real character count and a line
+  saying the remaining hunks are not shown.
+- `service_status`'s raw systemctl output was head-cut at 4,000 characters —
+  and systemctl puts the recent log lines LAST, which is where the reason a
+  unit is failing lives, so the silent cut dropped exactly the part being
+  looked for.
+
+## A setting that silently did nothing
+
+`max_tool_steps` has been in DEFAULT_SETTINGS at 150 and doing nothing at all.
+The turn loop read it and then threw the answer away:
+
+    _budget = self.settings.get("max_tool_steps", MAX_TOOL_CHAIN)
+    if self.settings.get("approval_mode", "none") == "none":
+        _budget = 0
+
+`_migrate_settings` POPS `approval_mode` ("so nothing can re-enable a
+confirmation prompt"), so `.get()` always returns its own default, that branch
+always fired, and an operator who set 20 got no cap. Uncapped is still the
+default, and deliberately so — a walk-away job should run until the model
+stops calling tools or Stop is pressed — but it is now expressed as
+`max_tool_steps = 0`, which is what the file says, and a positive value is
+honoured. A stored 150 (the old no-op default every install carries) migrates
+to 0, so no existing install is newly cut off mid-run.
+
+`plan_min_steps` was the same disease found by sweeping rather than by
+noticing: a key in DEFAULT_SETTINGS, commented "jobs smaller than this need no
+plan", that nothing read — not the host, not tasks.py, not the persona.
+Removed rather than wired, because the gate holds a turn open while the
+model's OWN plan has open items and a 2-item plan with 1 done is exactly the
+case that should be held, so a minimum would have weakened a gate that works.
+The new suite sweeps every setting and fails if one is read by nothing.
+
+That is the third bug out of the same pattern: a condition that cannot be
+false. The others were the adaptive-effort heavy rung (guarded with
+`and not _auton`, always False, so the bigger reasoning budget was never
+granted) and the propose/write_file split. `tests/test_deadconditions.py` pins
+the class rather than the instance: it proves the premise against the real
+migration, pins the budget, and prints every remaining always-true site so the
+next one is found by reading a test's output instead of by noticing a knob
+that does nothing.
+
+## Found by probing every file
+
+- **Two exploit builders ignored their `url`.** `auth_bypass_headers` assigned
+  it and never read it again, so all seventeen header sets and path mutations
+  were hardcoded to `/admin`; `auth_attack` printed the literal `TARGET_HOST`
+  and `/login` in its hydra commands while the ffuf command beside them in the
+  same list substituted correctly, so one of the two commands in every answer
+  was ready to run and the other had to be hand-edited.
+- **Four pieces of documentation described gates that do not exist** — an
+  approval dialog for action tools and for skill saves (there is none;
+  autonomous operation is the only posture, and the ast check plus the
+  sandboxed test run are what make a skill save safe) — and one block in
+  `basilisk_core` claimed the web-reading tools had been REMOVED while
+  `tool_web_read` is defined a few hundred lines above it.
+- `basilisk_ext/reach.py` and `basilisk_ext/verify.py` are imported by nothing;
+  each now says so at the top so neither reads as a description of what the app
+  can do. `verify`'s `settings` argument was normalised into a local and then
+  read by nothing, while its per-source read cap sat hardcoded at 4,000.
+- `_action_tool` accepted the tool's `name` and dropped it, so every action
+  tool logged under whatever the dispatcher happened to be holding.
+- The perf suite took a single timing sample per size, so whichever size got
+  descheduled decided the ratio — it went red during a parallel run and passed
+  alone seconds later. Best-of-seven now.
+- The website, `llms.txt` and the README all still described a web reader that
+  "reads only from a fixed allow-list" and refuses anything off it. That is not
+  how it works in either mode; all three now describe the shield and the
+  per-mode tiering.
+- Stated numbers that had gone stale: ~63k lines (72,274), 5,162 assertions,
+  and a suite count of 85 against 88 files. `tests/test_readme.py` now pins
+  every countable claim that can be checked without running the suite — tool
+  count against `basilisk_core`, builder count against `exploits.py`, line
+  count within 10%, and the theme names and count against `_THEME_SPECS`.
+
+## A new install could not chat
+
+The installer asked for a **Groq** key — "Groq is FREE and FAST" — and never
+for the SiliconFlow one. SiliconFlow is the only registered chat provider
+(`basilisk_core.PROVIDERS` has one entry, and DEFAULT_SETTINGS pins
+`active_provider` to it); Novita, GitHub and Google, which the prompt offered
+as alternatives, were removed. So a brand-new install collected a key the chat
+path never reads, never asked for the one it does, and opened to an app that
+returned an API error on every turn with nothing on screen to explain why.
+
+- The **SiliconFlow key is now the first thing asked for**, with the right
+  signup URL, honouring `SILICONFLOW_API_KEY`, and saying plainly that chat
+  will fail until it is set.
+- The **Groq key is still asked for, second and clearly optional**, labelled
+  as what it actually does: Groq's Whisper endpoint as a speech-to-text
+  fallback. Chat does not use it.
+- The installer **no longer pip-installs the `groq` library**. Nothing imports
+  it on any path the app uses: the one provider's engine is `openai_compat`,
+  so `GroqBackend` — the library's only consumer — is never constructed, and
+  Groq's STT is a plain HTTPS POST.
+- `--no-systemd` set a variable no line in the file ever read. Nothing has
+  installed a systemd unit since local-model support went. The flag is still
+  accepted and now documented as inert.
+- The header's step list claimed it installed "the three .py files ... +
+  systemd unit" and that step 3 installed "the Groq Python library (cloud
+  backend, primary)", and skipped steps 4 to 6 entirely. Rewritten to what it
+  does.
+- The import-failed fallback settings wrote `"theme": "basilisk"`, which is
+  not a theme key (so a re-tint silently fell through to the base sheet), and
+  `confirm_all_commands`, which `_migrate_settings` deletes on every load.
+
+`tests/test_assets.py` now checks the prompt against the provider registry
+itself, so adding or removing a provider fails the suite until the installer
+agrees.
+
+## Restored
+
+- The **offline whisper.cpp STT** path and the browser-engine hardening that
+  existed only in the operator's local zip and had never been pushed.
+- The installer no longer downgrades a newer install over a stable one: the
+  beta `install.sh` defaulted to the stable repository, and a version check
+  (`sort -V`, overridable with `BASILISK_ALLOW_DOWNGRADE=1`) now refuses to go
+  backwards.
+
+**5,681 assertions across 89 suites**, zero red. New: `test_themes.py`,
+`test_spend.py`, `test_readcaps.py`, `test_deadconditions.py`. GUARDRAIL
+byte-identical.
+
+---
+
 # v1.2.1.0
 
 **The operator's two overnight fixes, pinned with tests, plus the restored

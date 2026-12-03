@@ -116,6 +116,36 @@ check("jsonl trufflehog parses",
       cs.parse_scan("trufflehog",
         '{"DetectorName":"AWS","Verified":true,"SourceMetadata":{"Data":{"Filesystem":{"file":"a.py","line":1}}}}')["findings"][0]["severity"]=="critical")
 
+# A scanner that emits its collection as an explicit null — a clean run, or an
+# errored one — has the key PRESENT, so `.get(k, [])` returns None, not the
+# default, and the old parsers raised on `for x in None`. parse_scan caught it
+# and reported "parse failed", so a 0-finding scan read as a broken one. Each
+# collection is now `.get(k) or []`, so a null collection is simply 0 findings.
+for _tool, _payload in [("semgrep", '{"results": null}'),
+                        ("bandit", '{"results": null}'),
+                        ("osv-scanner", '{"results": null}'),
+                        ("trivy", '{"Results": null}'),
+                        ("grype", '{"matches": null}'),
+                        ("gitleaks", '{"findings": null}'),
+                        ("pip-audit", '{"dependencies": null}'),
+                        ("retire", '{"data": null}')]:
+    _r = cs.parse_scan(_tool, _payload)
+    check(f"{_tool}: null collection → ok + 0 findings, not a parse failure",
+          _r["ok"] and _r["findings"] == [])
+
+# A non-dict / non-list top level (a bare number or string from a truncated or
+# error payload) must yield 0 findings, never iterate the scalar and raise.
+for _tool in ("pip-audit", "retire", "semgrep", "trivy", "grype", "nuclei"):
+    _r = cs.parse_scan(_tool, "42")
+    check(f"{_tool}: scalar top level does not crash the parser", _r["ok"])
+
+# A list whose elements are not objects (a half-written JSONL stream) is
+# skipped element-by-element rather than taking the whole scan down.
+check("trivy: non-dict Results elements are skipped, not fatal",
+      cs.parse_scan("trivy", '{"Results": [null, 1, "x"]}')["findings"] == [])
+check("semgrep: non-dict results elements are skipped, not fatal",
+      cs.parse_scan("semgrep", '{"results": [null, 1, "x"]}')["findings"] == [])
+
 print("== scan_plan: intensity actually tunes the scan (regression guard) ==")
 def _semgrep_cmd(intensity):
     steps = cs.scan_plan(".", "python", intensity)["steps"]
@@ -132,6 +162,38 @@ check("light skips the slow live-verifier", not _has_tool("light", "trufflehog")
 check("normal keeps the live-verifier", _has_tool("normal", "trufflehog"))
 check("unknown intensity normalises to normal",
       cs.scan_plan(".", "auto", "banana")["intensity"] == "normal")
+
+print("== grype has its own parser (was silently routed to trivy → 0 findings) ==")
+_grype = json.dumps({"matches": [{
+    "vulnerability": {"id": "CVE-2021-1234", "severity": "Critical",
+                      "description": "bad thing",
+                      "fix": {"versions": ["1.2.3"], "state": "fixed"},
+                      "urls": ["https://nvd.nist.gov/vuln/detail/CVE-2021-1234"]},
+    "artifact": {"name": "libfoo", "version": "1.0.0",
+                 "locations": [{"path": "/app/libfoo"}]}}]})
+_gr = cs.parse_scan("grype", _grype)
+check("grype parses (does not silently drop)", _gr["ok"] and len(_gr["findings"]) == 1)
+check("grype reads matches[].vulnerability, not Results[]",
+      _gr["findings"][0]["rule"] == "CVE-2021-1234")
+check("grype severity mapped", _gr["findings"][0]["severity"] == "critical")
+check("grype package+fix pulled",
+      _gr["findings"][0]["package"] == "libfoo"
+      and _gr["findings"][0].get("fixed") == "1.2.3")
+
+print("== OSV severity: a CVSS *vector* string is not buried as info ==")
+# severity[].score in OSV is a CVSS vector, which cannot be float()'d. Before the
+# fix this fell through to "info"; now we use groups[].max_severity / db_specific.
+_osv_vec = json.dumps({"results": [{"source": {"path": "reqs.txt"}, "packages": [{
+    "package": {"name": "evil", "version": "1.0"},
+    "groups": [{"ids": ["GHSA-xxxx"], "max_severity": "9.8"}],
+    "vulnerabilities": [{
+        "id": "GHSA-xxxx", "summary": "rce",
+        "severity": [{"type": "CVSS_V3",
+                      "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}]}]}]}]})
+_ov = cs.parse_scan("osv", _osv_vec)
+check("osv finding parsed", _ov["ok"] and len(_ov["findings"]) == 1)
+check("osv CVSS-vector CVE is NOT buried as info",
+      _ov["findings"][0]["severity"] == "critical")
 
 print(f"\n{'='*40}\n  {passed} passed, {failed} failed\n{'='*40}")
 sys.exit(1 if failed else 0)

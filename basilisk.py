@@ -50,6 +50,8 @@ from typing import List, Dict, Any, Optional, Callable, Tuple
 
 from basilisk_core import (
     _as_int,
+    usage_cost, fmt_cost, fmt_tokens, model_price,
+    load_spend_ledger, save_spend_ledger,
     fabricated_tool_result, strip_fabricated_results,
     GroqBackend, OpenAICompatBackend, BackendRouter,
     ChatStore, Chat,
@@ -190,18 +192,46 @@ except Exception as _ve:  # noqa
 
 APP_ID  = "org.thepriest.basilisk"
 APP_NAME = "Basilisk"
-VERSION = "1.2.2.0"
+VERSION = "1.2.3.0"
+
+
+def _clip(s, n: int) -> str:
+    """Cut a string for display, and SAY that it was cut.
+
+    Every terminal line that showed a truncated value used a bare `[:n]` slice,
+    so the operator could not tell a cut from corruption. From a real session:
+
+        → tool: run({"command":"sudo nmap -Pn ... 192.168.1.1","r)
+        ✗ web_read: host '192.168.1.1' ... (SSRF floor — no approva
+
+    The first is a JSON preview sliced at 80 characters with a `)` appended
+    after it, so it reads as malformed JSON the model emitted rather than a
+    display limit. The second stops mid-word. Both are the same missing
+    character. An ellipsis costs one glyph and removes a whole class of
+    "is the tool broken?" — which matters most in the autonomous loop, where
+    the terminal line is the only thing the operator sees.
+    """
+    s = "" if s is None else str(s)
+    return s if len(s) <= n else s[:max(0, n - 1)] + "…"
 
 # ── Tool-chain efficiency knobs ──
 # How many model round-trips a single user turn may chain through.  With
 # read-only tools now batched (many lookups per round-trip), this budget
 # stretches much further than it looks.  On hitting it Basilisk doesn't dead-
 # end — it takes one final, tool-free turn to answer with what it gathered.
-# The y/n confirmation gate and the catastrophic-command hard block still
-# fire independently, so a high budget never means an unsupervised risky run.
-# This 150-step cap applies only in a SUPERVISED (per-command approval) mode;
-# it's overridable per-user via the "max_tool_steps" setting, and it resets
-# every turn so "keep going" always grants a fresh budget.
+# The catastrophic-command hard block and Stop fire independently of depth, so
+# a high budget never means an unguarded run.
+#
+# THIS NUMBER IS A FALLBACK, NOT THE DEFAULT. The shipped default is
+# max_tool_steps = 0, which means uncapped: a walk-away job runs until the
+# model stops calling tools or Stop is pressed. 150 is what a turn falls back
+# to only if the setting is missing entirely. The cap resets every turn, so
+# "keep going" always grants a fresh budget.
+#
+# (It used to be described as applying "only in a SUPERVISED (per-command
+# approval) mode". There is no such mode: _migrate_settings pops
+# approval_mode, which is why max_tool_steps was silently ignored for so long
+# — see _kick_assistant_turn.)
 MAX_TOOL_CHAIN = 150
 # Tools that count as "went and looked". The promise gate below asks whether
 # ANY of these ran this request before it lets a current-events turn end.
@@ -2218,6 +2248,41 @@ headerbar {
         version: this is a status strip, not a chat row. ---- */
 .activity-dock {
     margin: 2px 4px 0 4px;
+}
+/* Session spend: tokens and cost for THIS chat.
+   This was styled "deliberately quiet - reference, not a control": 12px in
+   the DIM ink (#8e8c88) on the card surface, so as not to compete with the
+   send button. That reasoning was wrong about what the thing IS. It is a
+   number the operator actively watches while a job runs, and at that size and
+   contrast it could not be read on a real screen at all -- quiet had become
+   invisible. It now takes the full-contrast ink, a weight and a size that
+   survives a glance from across a desk.
+   SIZED AGAINST THE BODY TEXT, NOT AGAINST A ROUND NUMBER. This sheet is
+   authored in px that _scale_css then multiplies by the detected ui_scale,
+   and that scale is 0.7 on a desktop monitor -- so the message text at 30px
+   here renders at about 21px, and the chip's old 12px rendered at about 8px.
+   That is the whole reason it could not be read. 22px lands near 15px on the
+   same screen: clearly legible, still visibly secondary to the message text.
+   Change it against .msg-assistant, not against what 22 looks like in a file.
+   Still monospace: the number changes every turn and a proportional font
+   makes it jitter sideways. Every colour is a palette value, so all nine
+   themes re-tint it. ASCII only, like the rest of this stylesheet (it is a
+   bytes literal). */
+.spend-chip {
+    margin: 2px 8px 0 4px;
+    padding: 8px 18px;
+    border-radius: 16px;
+    background-color: #171716;
+    border: 1px solid #232120;
+    color: #dfdedb;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+}
+.spend-chip:hover {
+    color: #d97757;
+    border-color: #d97757;
 }
 .activity-dock .activity-feed {
     margin: 0;
@@ -4938,6 +5003,14 @@ _ARG_ALIASES: Dict[str, Dict[str, str]] = {
     "cve_lookup":  {"cve": "product", "id": "product", "cve_id": "product",
                     "identifier": "product", "name": "product",
                     "software": "product", "package": "product"},
+    # The persona documents list_apps as taking `filter`; the implementation's
+    # parameter is `filter_text`. It worked only because BOTH dispatch entries
+    # happen to spell the fallback out inline --
+    # `a.get("filter", a.get("filter_text", ""))` -- which is the same
+    # two-places-to-keep-in-step arrangement this table exists to replace.
+    # Declared here so the contract holds wherever the call is made from.
+    "list_apps":   {"filter": "filter_text", "name": "filter_text",
+                    "query": "filter_text", "app": "filter_text"},
 }
 
 # Arguments without which the tool cannot do anything but damage or nonsense.
@@ -5181,6 +5254,88 @@ class ListWidget(Gtk.Box):
             self.append(row)
 
 
+_STR_PARAMS_CACHE: Optional[Dict[str, frozenset]] = None
+_IMPL_PARAMS_CACHE: Optional[Dict[str, frozenset]] = None
+
+
+def _impl_params() -> Dict[str, frozenset]:
+    """{tool name: EVERY parameter its implementation accepts}.
+
+    Used to widen the accepted-names check. The names the persona documents
+    are the model's contract, but they are prose, and prose drifts: list_apps
+    was documented as taking `filter` while the function's parameter is
+    `filter_text`, so a call using the REAL name was refused with "received
+    only unknown argument(s) ['filter_text']" -- the validator rejecting the
+    correct spelling. A name the implementation actually takes is never
+    unknown, whatever the example says."""
+    global _IMPL_PARAMS_CACHE
+    if _IMPL_PARAMS_CACHE is not None:
+        return _IMPL_PARAMS_CACHE
+    out: Dict[str, frozenset] = {}
+    try:
+        import inspect as _inspect
+        import basilisk_core as _bc
+        for nm in dir(_bc):
+            if not nm.startswith("tool_"):
+                continue
+            fn = getattr(_bc, nm, None)
+            if not callable(fn):
+                continue
+            try:
+                sig = _inspect.signature(fn)
+            except (TypeError, ValueError):
+                continue
+            ps = {pm.name for pm in sig.parameters.values()
+                  if pm.kind in (pm.POSITIONAL_OR_KEYWORD, pm.KEYWORD_ONLY)}
+            if ps:
+                out[nm[5:]] = frozenset(ps)
+    except Exception as e:
+        log(f"implementation-parameter map unavailable: {e}")
+        out = {}
+    _IMPL_PARAMS_CACHE = out
+    return out
+
+
+def _str_params() -> Dict[str, frozenset]:
+    """{tool name: the parameters its implementation annotates as `str`}.
+
+    Read from the real signatures in basilisk_core the first time it is asked,
+    never from a hand-written table: a tool that changes its arguments would
+    leave the table behind, and a table that is wrong here would coerce an
+    argument that was correct.
+
+    This exists for the one-element-list case below. basilisk_core has
+    `from __future__ import annotations`, so annotations arrive as the STRINGS
+    "str" / "Optional[str]" rather than the type object -- compare as text."""
+    global _STR_PARAMS_CACHE
+    if _STR_PARAMS_CACHE is not None:
+        return _STR_PARAMS_CACHE
+    out: Dict[str, frozenset] = {}
+    try:
+        import inspect as _inspect
+        import basilisk_core as _bc
+        for nm in dir(_bc):
+            if not nm.startswith("tool_"):
+                continue
+            fn = getattr(_bc, nm, None)
+            if not callable(fn):
+                continue
+            try:
+                sig = _inspect.signature(fn)
+            except (TypeError, ValueError):
+                continue
+            strs = {pm.name for pm in sig.parameters.values()
+                    if str(pm.annotation).replace("<class '", "").rstrip("'>")
+                    in ("str", "Optional[str]")}
+            if strs:
+                out[nm[5:]] = frozenset(strs)
+    except Exception as e:
+        log(f"string-parameter map unavailable (unwrapping disabled): {e}")
+        out = {}
+    _STR_PARAMS_CACHE = out
+    return out
+
+
 def _spec_arg_names() -> Dict[str, set]:
     """{tool: {accepted argument names}} lifted from the persona contract."""
     global _SPEC_ARGS_CACHE
@@ -5283,6 +5438,37 @@ def _normalise_tool_args(name: str, args: Any) -> Tuple[Dict[str, Any], str]:
     for alias, real in (_ARG_ALIASES.get(name) or {}).items():
         if alias in out and not str(out.get(real) or "").strip():
             out[real] = out.pop(alias)
+    # ── A ONE-ELEMENT LIST WHERE A STRING WAS MEANT ─────────────────
+    # The int/float coercion above deliberately leaves list and dict alone,
+    # because several tools really do take them (edits, paths, findings). But
+    # `{"url": ["https://x"]}` is a different mistake: a model wrapping ONE
+    # scalar in an array, which every tool-calling model does sometimes, and
+    # which is unambiguous to undo.
+    #
+    # A hostile-type sweep of all 157 tools found 18 that raise AttributeError
+    # on it -- `(url or "").strip()` with a list in `url` -- among them
+    # web_read, web_search, web_research, open_url, workspace_import,
+    # analyze_image and the whole juiceshop family. _tool_thread guarantees a
+    # result either way, so the turn no longer HANGS on this (that was fixed
+    # separately), but what the model gets back is
+    #     error: web_read failed with AttributeError: 'list' object has no
+    #     attribute 'strip'
+    # which costs a turn to recover from and tells it nothing about which
+    # argument was wrong.
+    #
+    # Only unwrapped when the implementation's own signature annotates that
+    # parameter `str` (see _str_params), the list holds exactly one item, and
+    # that item is a scalar. A longer list, a nested list, or a parameter typed
+    # Any/List is left exactly as it arrived -- those are either real typed
+    # arguments or a genuine mistake the tool should report in its own words.
+    _strs = _str_params().get(name)
+    if _strs:
+        for k in list(out):
+            v = out[k]
+            if (k in _strs and isinstance(v, (list, tuple)) and len(v) == 1
+                    and isinstance(v[0], (str, int, float))
+                    and not isinstance(v[0], bool)):
+                out[k] = str(v[0])
     # ── REQUIRED ARGUMENTS MUST ACTUALLY BE PRESENT ──
     # Checking "did ANY key land" is not enough, and the operator's round-2
     # audit proved it: `copy_path{path=/etc/hostname}` aliased cleanly to
@@ -5305,6 +5491,15 @@ def _normalise_tool_args(name: str, args: Any) -> Tuple[Dict[str, Any], str]:
     accepted = _spec_arg_names().get(name)
     if not accepted:
         return (out, "")            # no declared contract — nothing to check
+    # The documented names are the contract, but they are prose and prose
+    # drifts. A name the IMPLEMENTATION takes, or an alias target this table
+    # routes to, is never "unknown" however the persona example spells it —
+    # list_apps was documented as `filter` against a `filter_text` parameter,
+    # so the validator refused the correct spelling and (once the alias was
+    # declared) then refused every spelling.
+    accepted = (set(accepted)
+                | set((_ARG_ALIASES.get(name) or {}).values())
+                | set(_impl_params().get(name) or ()))
     if set(out) & accepted:
         return (out, "")            # at least one key landed; run it
     return (out, (
@@ -5975,6 +6170,21 @@ def _find_watermark_svg() -> Optional[str]:
 _WATERMARK_SVG_PATH = _find_watermark_svg()
 
 
+def _find_backdrop_image() -> Optional[str]:
+    """The operator's own photographic backdrop for the whole window.
+
+    Deliberately a SEPARATE lookup from the dragon watermark: that art is the
+    shipped, alpha-baked fallback, while this is whatever image the operator
+    dropped into assets/app/ to be the real background.  Its own name keeps
+    the two from ever standing in for each other, and returning None when the
+    file is absent is what leaves the dragon as the fallback path."""
+    return _find_asset("basilisk-backdrop.jpg")
+
+
+# Resolved once at import; _build_chat_watermark prefers it over the dragon.
+_BACKDROP_IMAGE_PATH = _find_backdrop_image()
+
+
 def _find_cross_svg() -> Optional[str]:
     """Locate the operator's cross emblem (shown as the user avatar)."""
     candidates = _asset_paths("basilisk-cross.svg")
@@ -6402,10 +6612,31 @@ def _action_changes_state(label: str) -> bool:
     name for a no-argument call. Total: an unknown tool is treated as NOT
     state-changing, which is the conservative direction — it leaves the
     guard exactly as strict as it is today rather than quietly widening it.
+
+    IT CAN ALSO BE A BATCH'S COMBINED LABEL, "a + b: arg", and that is the
+    case this used to get wrong. Splitting at the first colon gave
+    "system_info + loot_record" — not a tool name, so the answer was False
+    and a batch that DID change state was recorded as read-only. Fourteen
+    state-changing tools are in the fast path and can be batched
+    (loot_record, asset_record, scope_set, submit_flag, oracle_arm,
+    report_findings, verify_solve and the rest), so this was reachable, not
+    theoretical: the repeat guard reads this flag to tell "verify, verify,
+    verify with nothing changing" from "edit, verify, edit, verify", and a
+    state change it cannot see is a legitimate next step it may refuse.
+
+    ANY member changing state makes the action state-changing. Splitting on
+    the batch joiner can also cut an argument that happens to contain " + ",
+    which is harmless here: the extra piece is matched as a whole token
+    against the tool set, so it can only be ignored, never mistaken for a
+    tool. The direction of that error stays conservative.
     """
     try:
-        name = (label or "").split(":", 1)[0].strip()
-        return name in _STATE_CHANGING_TOOLS
+        raw = label or ""
+        for part in raw.split(" + "):
+            name = part.split(":", 1)[0].strip()
+            if name in _STATE_CHANGING_TOOLS:
+                return True
+        return False
     except Exception:
         return False
 
@@ -8901,6 +9132,58 @@ class SettingsDialog(Adw.PreferencesDialog):
         d_page.set_title("Display")
         d_page.set_icon_name("video-display-symbolic")
 
+        # ── THEME ──────────────────────────────────────────
+        tg = Adw.PreferencesGroup()
+        tg.set_title("Theme")
+        tg.set_description(
+            "Applies live — no restart.  Every theme is the same stylesheet "
+            "recoloured, so they all stay in step as the app grows.  Danger "
+            "red, warning amber and success green are deliberately the same "
+            "in all of them.")
+        theme_row = Adw.ComboRow()
+        theme_row.set_title("Colour theme")
+        theme_row.set_subtitle("Black-first palettes with a single accent hue.")
+        self._theme_keys = list(THEME_ORDER)
+        theme_row.set_model(Gtk.StringList.new(
+            [THEMES[k][0] for k in self._theme_keys]))
+        _cur = str(parent.settings.get("theme", DEFAULT_THEME)).strip().lower()
+        if _cur not in THEMES:
+            _cur = DEFAULT_THEME
+        theme_row.set_selected(self._theme_keys.index(_cur))
+        theme_row.connect("notify::selected", self._on_theme_changed)
+        tg.add(theme_row)
+        d_page.add(tg)
+
+        # ── PRICING FOR THE SPEND CHIP ────────────────────────────────
+        # The catalogue carries published prices, but it is maintained by hand
+        # and a provider can reprice overnight — and the operator may be
+        # running a model that is not in it at all. These two fields override
+        # the catalogue for the ACTIVE model, which is the one the chip is
+        # counting, so the number on screen can always be made true.
+        pg = Adw.PreferencesGroup()
+        pg.set_title("Token pricing")
+        _mid = parent._active_model_id() if hasattr(parent, "_active_model_id") else ""
+        _pin, _pout, _ = model_price(_mid, parent.settings)
+        pg.set_description(
+            f"USD per MILLION tokens for {_mid or 'the active model'}. "
+            "Used by the token chip beside the composer to price this chat. "
+            "Leave as-is to use the published catalogue price.")
+        self._price_model_id = _mid
+        in_row = Adw.SpinRow.new_with_range(0.0, 1000.0, 0.01)
+        in_row.set_title("Input  $/M tokens")
+        in_row.set_digits(3)
+        in_row.set_value(float(_pin))
+        in_row.connect("notify::value", self._on_price_changed)
+        pg.add(in_row)
+        out_row = Adw.SpinRow.new_with_range(0.0, 1000.0, 0.01)
+        out_row.set_title("Output $/M tokens")
+        out_row.set_digits(3)
+        out_row.set_value(float(_pout))
+        out_row.connect("notify::value", self._on_price_changed)
+        pg.add(out_row)
+        self._price_in_row, self._price_out_row = in_row, out_row
+        d_page.add(pg)
+
         dg = Adw.PreferencesGroup()
         dg.set_title("UI scale")
         dg.set_description(
@@ -9371,11 +9654,15 @@ class SettingsDialog(Adw.PreferencesDialog):
         # Input (speak instead of type)
         ig = Adw.PreferencesGroup()
         ig.set_title("Speak instead of type")
+        _local_model = (basilisk_voice.find_whisper_model(
+            parent.settings.get("stt_model_local", ""))
+            if basilisk_voice is not None else None)
         if stt is not None and stt.recorder_available():
             ig.set_description(
                 f"Mic recorder: {stt.recorder_name()}.  Transcribed by "
-                "SiliconFlow (SenseVoiceSmall) or Groq (Whisper) — whichever "
-                "key you have.")
+                "SiliconFlow, Groq, or locally with whisper.cpp"
+                + (f" ({os.path.basename(_local_model)} found on this machine)"
+                   if _local_model else "") + ".")
         elif stt is not None:
             ig.set_description(
                 "No microphone recorder found.  Install pulseaudio-utils "
@@ -9397,10 +9684,14 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.stt_provider_row = Adw.ComboRow()
         self.stt_provider_row.set_title("Transcription provider")
         self.stt_provider_row.set_subtitle(
-            "Auto uses your active chat provider when it can transcribe.")
-        self._stt_provider_keys = ["auto", "siliconflow", "groq"]
+            "Auto uses a cloud provider you configured.  Local runs "
+            "whisper.cpp on this machine — no key, no network.")
+        self._stt_provider_keys = ["auto", "local", "siliconflow", "groq"]
         self.stt_provider_row.set_model(Gtk.StringList.new(
-            ["Auto", "SiliconFlow (SenseVoiceSmall)", "Groq (Whisper)"]))
+            ["Auto (cloud, if configured)",
+             "Local — whisper.cpp (offline)",
+             "SiliconFlow (SenseVoiceSmall)",
+             "Groq (Whisper)"]))
         cur_sp = (parent.settings.get("stt_provider") or "auto").lower()
         if cur_sp in self._stt_provider_keys:
             self.stt_provider_row.set_selected(
@@ -9450,6 +9741,22 @@ class SettingsDialog(Adw.PreferencesDialog):
                                                        r.get_text().strip()
                                                        or "whisper-large-v3-turbo"))
         ig.add(self.stt_model_row)
+
+        # Offline whisper.cpp model path.  Blank = auto-find in the usual
+        # directories; the detected path is shown as the tooltip so the
+        # operator can see WHICH model voice will use.
+        self.stt_local_model_row = Adw.EntryRow()
+        self.stt_local_model_row.set_title("Local whisper model (ggml .bin)")
+        self.stt_local_model_row.set_text(
+            parent.settings.get("stt_model_local", "") or "")
+        if _local_model:
+            self.stt_local_model_row.set_tooltip_text(
+                f"Auto-detected: {_local_model}")
+        self.stt_local_model_row.set_show_apply_button(True)
+        self.stt_local_model_row.connect(
+            "apply",
+            lambda r: self._set("stt_model_local", r.get_text().strip()))
+        ig.add(self.stt_local_model_row)
 
         self.stt_lang_row = Adw.EntryRow()
         self.stt_lang_row.set_title("Language hint (optional)")
@@ -9834,6 +10141,42 @@ class SettingsDialog(Adw.PreferencesDialog):
     def _on_max(self, row, *args):
         self._set("max_tokens", int(row.get_value()))
 
+    def _on_price_changed(self, *_a):
+        """Store the operator's price for the ACTIVE model, per million tokens.
+
+        Written as a per-model map rather than two flat settings, so switching
+        models does not silently apply one model's price to another's tokens —
+        which would make the chip confidently wrong instead of merely unset.
+        """
+        try:
+            mid = getattr(self, "_price_model_id", "") or ""
+            if not mid:
+                return
+            prices = dict(self.win.settings.get("model_prices") or {})
+            prices[mid] = [round(float(self._price_in_row.get_value()), 4),
+                           round(float(self._price_out_row.get_value()), 4)]
+            self._set("model_prices", prices)
+            self.win._refresh_spend_chip()
+        except Exception as e:
+            log(f"price update failed: {e}")
+
+    def _on_theme_changed(self, row, *_a):
+        """Persist and apply the chosen theme immediately.
+
+        No debounce, unlike the UI-scale spinner: a dropdown fires once per
+        pick, and the point of a theme picker is that you see the result while
+        the dialog is still open.
+        """
+        try:
+            key = self._theme_keys[row.get_selected()]
+        except Exception:
+            return
+        self._set("theme", key)
+        try:
+            self.win.app.apply_theme(key)
+        except Exception as e:
+            log(f"theme apply failed: {e}")
+
     def _on_ui_scale(self, row, *args):
         # Persist as float.  Then trigger a LIVE CSS reload so the
         # change is visible immediately — no app restart needed.
@@ -10114,6 +10457,15 @@ class MainWindow(Adw.ApplicationWindow):
             log(f"basilisk_ext not loaded: {_e}")
 
         self.current_chat_id: Optional[int] = None
+        # Per-chat token/cost totals: {chat_id (str): [in, out, usd, unmetered]}
+        # Loaded from disk, because "per chat, not per process" has to survive
+        # closing the app -- it did not, and every chat read zero on the next
+        # launch, including one that had been running all afternoon.
+        self._spend_by_chat: dict = load_spend_ledger()
+        self._spend_in = 0
+        self._spend_out = 0
+        self._spend_usd = 0.0
+        self._spend_unknown = 0
         self.current_agent_mode = bool(self.settings.get("agent_mode_default",
                                                           True))
         # ── UNLEASH: the master switch (the big red dragon button) ──
@@ -10959,15 +11311,37 @@ class MainWindow(Adw.ApplicationWindow):
             log(f"backdrop brightness apply failed: {e}")
 
     def _build_chat_watermark(self):
-        """A large, faint dragon watermark for behind the chat.  Loads either a
-        PNG (the dragon emblem, already alpha-baked) or an SVG.  Non-interactive
-        (never grabs touch/clicks), scaled to fit, low opacity so it sets the
-        mood without fighting the text.  Returns None if the art isn't on disk."""
+        """The full-window backdrop art, drawn behind the sidebar, the chat and
+        the composer at once.  Prefers the operator's own image
+        (`_BACKDROP_IMAGE_PATH`, an opaque photograph); falls back to the
+        shipped dragon watermark, PNG (already alpha-baked) or SVG.
+        Non-interactive (never grabs touch/clicks), scaled to fit, low opacity
+        so it sets the mood without fighting the text.  Returns None if no art
+        is on disk at all."""
         path = _WATERMARK_SVG_PATH
-        if not path:
+        if not path and not _BACKDROP_IMAGE_PATH:
             return None
         try:
-            if path.lower().endswith(".png"):
+            # ── THE OPERATOR'S OWN IMAGE COMES FIRST ──
+            # This is not the shipped watermark and must not be treated like
+            # one: it is an opaque photograph rather than alpha-baked art, and
+            # an operator who put a file there wants to SEE it — the dragon is
+            # the fallback for the installs that never had one.  Kept at the
+            # watermark's own bounded size and through the same shared cache
+            # for the reason spelled out under the PNG branch: this file
+            # backdrops a chat that repaints on every scroll frame and every
+            # streamed token, so a full-res decode per frame buys pixels the
+            # scrim then throws away.
+            #
+            # 0.45 and not more: it is the SAME legibility ceiling the shipped
+            # art is held to (test_guiwiring pins every literal opacity in this
+            # method below half strength), and the operator can lift the real
+            # brightness from the Display page's slider without editing this.
+            tex, opacity = None, 0.0
+            if _BACKDROP_IMAGE_PATH:
+                tex = _cached_texture(_BACKDROP_IMAGE_PATH, 1100)
+                opacity = 0.45
+            if tex is None and path and path.lower().endswith(".png"):
                 # BOUNDED, AND SHARED. Full resolution is 1672x941, i.e. a 6MB
                 # RGBA texture that COVER rescales behind the chat on every
                 # repaint — and the chat repaints on every scroll frame and
@@ -10998,7 +11372,7 @@ class MainWindow(Adw.ApplicationWindow):
                 # this value together are what keep the neon lines in the
                 # art from competing with the UI's own red.
                 opacity = 0.48
-            else:
+            elif tex is None and path:
                 tex = _svg_texture(path, 720)
                 opacity = 0.2
             if tex is None:
@@ -11549,6 +11923,24 @@ class MainWindow(Adw.ApplicationWindow):
         self.activity_dock.set_visible(False)
         actions_row.insert_child_after(self.activity_dock, chips_scroll)
 
+        # ── SESSION SPEND CHIP ────────────────────────────────────────
+        # Sits in the actions row beside the activity dock, so it is in the
+        # operator's eyeline while a turn runs without taking a line of its
+        # own. Hidden until the first metered turn, so a fresh chat is not
+        # decorated with "0 tokens · $0".
+        #
+        # It reads "<tokens> · <cost>" for THIS CHAT. Per chat rather than per
+        # process because that is the question actually being asked ("what has
+        # this conversation cost"), and because a long-running window would
+        # otherwise show one number that belongs to no particular piece of
+        # work. A trailing "+" means at least one turn came back with no usage
+        # reported, i.e. the true figure is higher — see _refresh_spend_chip.
+        self.spend_chip = Gtk.Label(label="")
+        self.spend_chip.add_css_class("spend-chip")
+        self.spend_chip.set_valign(Gtk.Align.CENTER)
+        self.spend_chip.set_visible(False)
+        actions_row.insert_child_after(self.spend_chip, self.activity_dock)
+
         area.append(actions_row)
 
         # Staged attachments sit HERE — between the action chips and the
@@ -11738,7 +12130,62 @@ class MainWindow(Adw.ApplicationWindow):
         if keyval == Gdk.KEY_F2:
             self._rename_current_chat()
             return True
+        # ── Tab: agent mode.  Shift+Tab: leashed <-> unleashed. ──────────
+        # Both drive the EXISTING toggle buttons via set_active rather than
+        # writing the state fields, because every side effect of a mode change
+        # — per-chat persistence, the subtitle, the unleash repaint, forcing
+        # agent mode on when arming — hangs off those buttons' handlers. Set
+        # the field directly and the keyboard produces a different, quieter
+        # mode change than the mouse does, which is the kind of split that
+        # ends with the UI disagreeing about which mode is live.
+        #
+        # Guarded by the same _restoring_session check the handlers use, so a
+        # keypress during a chat switch cannot latch a mode onto a repaint.
+        #
+        # THE COST, stated plainly: Tab no longer moves focus inside the main
+        # window. That is the trade for a one-key mode switch while typing,
+        # which is where it is actually wanted. Dialogs and the preferences
+        # window are separate toplevels and never reach this handler, so Tab
+        # still cycles fields in every form in the app.
+        if keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab) and not ctrl and not alt:
+            return self._mode_hotkey(keyval, state)
         return False
+
+    def _mode_hotkey(self, keyval, state) -> bool:
+        """Tab / Shift+Tab mode switching.  True when the key was consumed.
+
+        Lives in one place because it is reached from TWO controllers. The
+        window-level handler is BUBBLE phase, so the focused widget gets first
+        refusal — and the composer is a TextView, which consumes Tab itself
+        (inserting a tab, or moving focus). That meant the window handler never
+        saw Tab in the one situation the shortcut is for: while typing. So
+        _on_input_key calls this too, and whichever fires first wins; the other
+        never sees the event.
+        """
+        if getattr(self, "_restoring_session", False):
+            return True
+        shift = (bool(state & Gdk.ModifierType.SHIFT_MASK)
+                 or keyval == Gdk.KEY_ISO_Left_Tab)
+        if shift:
+            btn = getattr(self, "unleash_toggle", None)
+            if btn is None:
+                return False
+            # set_active drives _on_unleash_toggled, which owns the repaint,
+            # the terminal line, forcing agent mode on, and the arm/disarm
+            # messaging. Nothing here duplicates any of it.
+            btn.set_active(not btn.get_active())
+            return True
+        btn = getattr(self, "agent_toggle", None)
+        if btn is None:
+            return False
+        want = not btn.get_active()
+        btn.set_active(want)
+        try:
+            self._show_toast("Agent mode on" if want else "Agent mode off",
+                             timeout=2)
+        except Exception:
+            pass
+        return True
 
     def _stop_if_busy(self):
         """Escape, from anywhere in the window.
@@ -11986,6 +12433,7 @@ class MainWindow(Adw.ApplicationWindow):
         # one of the children the clear-out below unparents.
         self._switch_session(chat_id)
         self.current_chat_id = chat_id
+        self._load_spend(chat_id)   # totals follow the chat, not the process
         # The dial the backend reads follows the chat, so a chat latched at
         # HIGH keeps thinking at HIGH when you come back to it tomorrow.
         self._apply_chat_effort(chat_id)
@@ -12589,6 +13037,13 @@ class MainWindow(Adw.ApplicationWindow):
     # ── sending ─────────────────────────────────────────────────
 
     def _on_input_key(self, controller, keyval, keycode, state):
+        # Tab / Shift+Tab switch mode even with the composer focused — see
+        # _mode_hotkey. Handled before anything else so the TextView does not
+        # get to insert a tab character first.
+        if (keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab)
+                and not (state & Gdk.ModifierType.CONTROL_MASK)
+                and not (state & Gdk.ModifierType.ALT_MASK)):
+            return self._mode_hotkey(keyval, state)
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
             if not shift:
@@ -13399,6 +13854,10 @@ class MainWindow(Adw.ApplicationWindow):
         "email_header_injection": "building an email-header injection",
         "websocket_probe":    "probing WebSockets",
         "oauth_probe":        "probing the OAuth flow",
+        "jndi_injection":     "building a JNDI/Log4Shell lookup",
+        "expression_language_injection": "building an EL-injection payload",
+        "http_parameter_pollution": "building a parameter-pollution probe",
+        "web_cache_deception": "probing cache deception",
         "attack_surface":     "mapping the attack surface",
         "verify_solve":       "confirming the solve against ground truth",
         "webapp_recon":       "sweeping the app",
@@ -13670,15 +14129,29 @@ class MainWindow(Adw.ApplicationWindow):
         # with whatever was gathered.  The directive below tells the model
         # to stop calling tools; _after_stream ignores any it emits anyway.
         self._tool_chain_depth += 1
-        _budget = self.settings.get("max_tool_steps", MAX_TOOL_CHAIN)
-        # Autonomous walk-away mode (no per-command approval — the default) runs
-        # UNCAPPED: it keeps going until the task is actually finished (the model
-        # stops calling tools) or you press Stop. Stop and the catastrophic-
-        # command hard block fire regardless of depth, so uncapped never means an
-        # unsupervised risky run. The max_tool_steps cap only applies in a
-        # supervised (per-command approval) mode.
-        if self.settings.get("approval_mode", "none") == "none":
-            _budget = 0  # 0 == unlimited: run to completion
+        # ── THE CAP THE OPERATOR SETS IS THE CAP ────────────────────────
+        # This read max_tool_steps and then threw the answer away:
+        #
+        #     if self.settings.get("approval_mode", "none") == "none":
+        #         _budget = 0
+        #
+        # _migrate_settings POPS approval_mode ("so nothing can re-enable a
+        # confirmation prompt"), so .get() always returns its "none" default,
+        # that branch always fired, and max_tool_steps — a documented key in
+        # DEFAULT_SETTINGS — did nothing whatever it was set to. Third instance
+        # of this exact dead-condition shape (the adaptive-effort heavy rung
+        # and the propose/write_file split are the others).
+        #
+        # Uncapped is still the DEFAULT, and that is deliberate: a walk-away
+        # job should run until the model stops calling tools or Stop is
+        # pressed. It is now expressed as max_tool_steps = 0, which is what
+        # DEFAULT_SETTINGS says, with a stored 150 (the old no-op default)
+        # migrated to 0 so no existing install is newly cut off mid-run. Stop
+        # and the catastrophic-command floor fire regardless of depth either
+        # way, so uncapped never means unguarded.
+        _budget = _as_int(self.settings.get("max_tool_steps", 0), 0)
+        if _budget < 0:
+            _budget = 0
         if _budget and self._tool_chain_depth > _budget and not self._tools_locked:
             self._tools_locked = True
             self.terminal_log("── tool budget reached; finalizing answer", "dim")
@@ -14494,14 +14967,15 @@ class MainWindow(Adw.ApplicationWindow):
         # lists exactly the tools it was told about (leashed vs armed tracks
         # automatically) and never a phantom one. Agent mode only — the model
         # can only act then — and cached by prompt so it is parsed once, not
-        # every turn. Native tool-calling is ON by default (the OpenCode
-        # contract); the text `<tool>` protocol is retained as an automatic
-        # per-model fallback when a provider rejects the tools field. The
-        # fallback here is True, in lockstep with DEFAULT_SETTINGS and the
-        # router gate, so a settings dict missing the key still drives natively.
+        # every turn. OPT-IN: native tool-calling is OFF by default (it
+        # regressed on the live setup — empty calls, model goes silent); the
+        # text `<tool>` protocol is the driver unless the operator turns this on
+        # in Settings. The fallback here is False on purpose, in lockstep with
+        # DEFAULT_SETTINGS and the router gate, so a settings dict missing the
+        # key never flips it on.
         _tools = None
         if self.current_agent_mode and self.settings.get(
-                "native_tool_calls", True):
+                "native_tool_calls", False):
             try:
                 _ph = hash(sysprompt)
                 _c = getattr(self, "_tools_cache", None)
@@ -14666,8 +15140,96 @@ class MainWindow(Adw.ApplicationWindow):
                 pass
         return False
 
+    # ══════════════════════════════════════════════════════════════
+    # SESSION SPEND
+    # ══════════════════════════════════════════════════════════════
+    def _account_turn(self, meta):
+        """Fold one turn's provider-reported usage into this chat's totals.
+
+        Per CHAT, not per process: "what has this conversation cost" is the
+        question an operator actually asks, and it has to survive switching
+        chats and come back right. Totals are therefore keyed by chat id and
+        restored by _load_spend when a chat is opened.
+
+        A turn whose provider reported no usage increments _spend_unknown
+        instead of adding zero. Silently treating an unmetered turn as free is
+        how a readout drifts quietly below the real bill, which is the one
+        failure that makes the whole feature untrustworthy.
+        """
+        try:
+            u = (meta or {}).get("usage")
+            if not isinstance(u, dict):
+                self._spend_unknown = getattr(self, "_spend_unknown", 0) + 1
+            else:
+                self._spend_in = getattr(self, "_spend_in", 0) + int(u.get("in") or 0)
+                self._spend_out = getattr(self, "_spend_out", 0) + int(u.get("out") or 0)
+                self._spend_usd = getattr(self, "_spend_usd", 0.0) + usage_cost(
+                    u, (meta or {}).get("model") or "", self.settings)
+            self._save_spend()
+            self._refresh_spend_chip()
+        except Exception as e:
+            log(f"spend accounting failed: {e}")
+
+    def _spend_reset(self):
+        self._spend_in = 0
+        self._spend_out = 0
+        self._spend_usd = 0.0
+        self._spend_unknown = 0
+
+    def _save_spend(self):
+        cid = self.current_chat_id
+        if cid is None:
+            return
+        # str keys throughout: this map is written to JSON, which has no
+        # integer keys, so an int key here and a str key after a restart would
+        # read as two different chats.
+        self._spend_by_chat[str(cid)] = [self._spend_in, self._spend_out,
+                                         self._spend_usd, self._spend_unknown]
+        save_spend_ledger(self._spend_by_chat)
+
+    def _load_spend(self, chat_id):
+        row = self._spend_by_chat.get(str(chat_id))
+        if row:
+            (self._spend_in, self._spend_out,
+             self._spend_usd, self._spend_unknown) = row
+        else:
+            self._spend_reset()
+        self._refresh_spend_chip()
+
+    def _refresh_spend_chip(self):
+        chip = getattr(self, "spend_chip", None)
+        if chip is None:
+            return
+        try:
+            tot = getattr(self, "_spend_in", 0) + getattr(self, "_spend_out", 0)
+            unknown = getattr(self, "_spend_unknown", 0)
+            if not tot and not unknown:
+                chip.set_visible(False)
+                return
+            chip.set_visible(True)
+            txt = f"{fmt_tokens(tot)} · {fmt_cost(getattr(self, '_spend_usd', 0.0))}"
+            if unknown:
+                txt += "+"          # at least one turn went unmetered
+            chip.set_label(txt)
+            tip = (f"This chat: {getattr(self, '_spend_in', 0):,} in + "
+                   f"{getattr(self, '_spend_out', 0):,} out = {tot:,} tokens, "
+                   f"{fmt_cost(getattr(self, '_spend_usd', 0.0))}.")
+            if unknown:
+                tip += (f"\n{unknown} turn(s) reported no usage, so the real "
+                        f"total is higher — that is what the + means.")
+            tip += ("\nPrices come from Settings -> Display -> Token pricing, "
+                    "or the published catalogue.")
+            chip.set_tooltip_text(tip)
+        except Exception as e:
+            log(f"spend chip refresh failed: {e}")
+
     def _on_stream_done_body(self, meta):
         final = self.streaming_msg_widget.finish_streaming()
+        # ── WHAT THIS TURN COST ───────────────────────────────────────────
+        # Counts come from the provider's own usage chunk; a turn where it
+        # reported nothing adds nothing, and is counted as UNKNOWN rather than
+        # free (see _spend_unknown, which makes the readout say so).
+        self._account_turn(meta)
         # ── THE BACKEND'S FULL TEXT IS AUTHORITATIVE ──────────────────────
         # Normally the widget buffer and meta["text"] are identical: every
         # content token is pushed through on_token into the buffer. They can
@@ -14948,7 +15510,24 @@ class MainWindow(Adw.ApplicationWindow):
         # never called web_read. The turn ended "done" with a promise in it.
         # Same two-tier gate, so a finished answer that CITES a source is
         # never fetched behind the operator's back.
-        if _recover_fence and not self._shell_block_command(final):
+        #
+        # ...except the second tier of _recover_fence is reply_intends_action,
+        # which is the MISSION loop's predicate (basilisk_core says so in its
+        # docstring and names reply_is_bare_stall as answer mode's). On a
+        # non-mission turn that made "a finished answer that CITES a source"
+        # exactly what DID get fetched: the reply delivered the whole answer,
+        # mentioned a further step, and the host went and read a link out of it
+        # — a second, unasked-for message about a page the operator had already
+        # been given the substance of.
+        #
+        # Narrowed HERE rather than in _recover_fence itself, deliberately. That
+        # flag also gates the printed-SHELL-BLOCK recovery, which is the fix for
+        # "it showed me a command instead of running it"; tightening that would
+        # stop legitimate commands executing, which is a worse failure than an
+        # extra fetch. A mission still always recovers, as before.
+        _url_fence = (self._mission_active or reply_is_bare_stall(final)) \
+            if _recover_fence else False
+        if _url_fence and not self._shell_block_command(final):
             _url = printed_url_target(final)
             if _url:
                 synthetic = ('<tool name="web_read">' + json.dumps({
@@ -15037,10 +15616,29 @@ class MainWindow(Adw.ApplicationWindow):
         # itself — the very thing the model kept saying it would do. Bounded to
         # twice per request so it advances the read without becoming its own
         # loop, and it hands the ACTUAL article back for the model to answer from.
+        # reply_is_bare_stall, NOT reply_intends_action. This gate only runs
+        # when `not self._mission_active` -- i.e. in answer mode -- and
+        # reply_intends_action is documented in basilisk_core as the MISSION
+        # loop's question, with answer mode told in the same docstring to use
+        # reply_is_bare_stall instead. Using the mission predicate here meant a
+        # reply that DELIVERED a full answer and merely mentioned a further
+        # step ("...Sources: courts.ie, RTE. Want me to pull the full
+        # articles?") was graded as an unkept promise, so the host fetched the
+        # top result on its own and the operator got a second, unasked-for
+        # message about a page they had already been given the substance of.
+        #
+        # reply_is_bare_stall asks the question that actually matters here: did
+        # this reply hand the operator ANYTHING, or was it only a promise? A
+        # reply carrying real prose, a list or a table has already delivered,
+        # and following a link behind it can only produce a duplicate.
+        #
+        # A genuine stall ("Let me read the top result now.") still scores True
+        # on both predicates, so the loop this gate was written to break is
+        # still broken.
         if (not executable and not cancelled and not self._stop_requested
                 and self.current_agent_mode and not self._tools_locked
                 and not self._mission_active
-                and reply_intends_action(final)
+                and reply_is_bare_stall(final)
                 and (getattr(self, "_tools_used_this_request", set())
                      & _WEB_TOOL_NAMES)
                 and getattr(self, "_forced_followthrough", 0) < 2):
@@ -15938,7 +16536,7 @@ class MainWindow(Adw.ApplicationWindow):
                 f"[{self._error_retries}]", "dim")
             self._activity_note(
                 "stream error - retrying in %ds (attempt %d): %s"
-                % (delay // 1000, self._error_retries, str(err)[:80]), "gate")
+                % (delay // 1000, self._error_retries, _clip(err, 80)), "gate")
             self._set_working(True, "retrying after error…")
             self._schedule_kick(delay)
             return False
@@ -16043,7 +16641,10 @@ class MainWindow(Adw.ApplicationWindow):
         in that wrapper, and a research fetch must not be a way around it."""
         def _rd(url):
             try:
-                return self._web_read_gated(url, 14000)
+                # Research fetches read as much as a direct one; a
+                # source summarised from a third of its text is the
+                # same defect one layer down.
+                return self._web_read_gated(url, 24000)
             except Exception as e:
                 return {"ok": False, "error": f"{type(e).__name__}: {e}"}
         return _rd
@@ -16137,7 +16738,11 @@ class MainWindow(Adw.ApplicationWindow):
         if n == "workspace_read_many":
             return lambda: tool_workspace_read_many(
                 a.get("paths", a.get("files", a.get("path", a.get("items")))),
-                _i("max_chars", "chars", "limit", default=6000))
+                # 24000, matching tool_workspace_read_many's own default. This
+                # read 6000 and so overrode it on every call the model made —
+                # the same "raised the default, the caller still hardcodes the
+                # old number" defect as the web_read dispatch above.
+                _i("max_chars", "chars", "limit", default=24000))
         if n == "workspace_delete":
             return lambda: tool_workspace_delete(path)
         if n == "workspace_diff":
@@ -16277,6 +16882,32 @@ class MainWindow(Adw.ApplicationWindow):
                 return _ext_unavailable("xslt_injection", "exploits")
             return lambda: _exploits.xslt_injection(
                 a.get("mode", "detect"), a.get("cmd", a.get("command", "id")))
+        if n == "jndi_injection":
+            if _exploits is None:
+                return _ext_unavailable("jndi_injection", "exploits")
+            return lambda: _exploits.jndi_injection(
+                a.get("mode", "detect"),
+                a.get("host", a.get("callback", a.get("listener", "OOB_HOST"))),
+                a.get("surface", "all"))
+        if n == "expression_language_injection":
+            if _exploits is None:
+                return _ext_unavailable("expression_language_injection",
+                                        "exploits")
+            return lambda: _exploits.expression_language_injection(
+                a.get("engine", a.get("mode", "detect")),
+                a.get("cmd", a.get("command", "id")))
+        if n == "http_parameter_pollution":
+            if _exploits is None:
+                return _ext_unavailable("http_parameter_pollution", "exploits")
+            return lambda: _exploits.http_parameter_pollution(
+                a.get("mode", "duplicate"),
+                a.get("param", a.get("key", a.get("name", "id"))))
+        if n == "web_cache_deception":
+            if _exploits is None:
+                return _ext_unavailable("web_cache_deception", "exploits")
+            return lambda: _exploits.web_cache_deception(
+                a.get("mode", "probe"),
+                a.get("path", a.get("url", a.get("target", "/account"))))
         if n == "parse_scan":
             return lambda: tool_parse_scan(
                 a.get("tool", a.get("scanner", a.get("name", ""))),
@@ -16728,7 +17359,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._activity_note(
                 "repeat guard dropped %d already-run tool(s): %s"
                 % (len(_dropped),
-                   ", ".join(c.name for c in _dropped)[:120]), "gate")
+                   _clip(", ".join(c.name for c in _dropped), 120)), "gate")
         # Per-tool recall entries so a later SOLO call of the same tool is
         # recognised as a repeat.  The combined label still names the action
         # for the log, but the per-tool keys are what the guard counts.
@@ -16849,11 +17480,19 @@ class MainWindow(Adw.ApplicationWindow):
         # it in _feed_tool_result. The guard sits here rather than at each tool
         # because this is the one place every single-tool call passes through.
         self._pending_action = self._action_label(call)
+        # THIS IS A SOLO CALL, SO THE BATCH LIST IS NOT OURS.
+        # _feed_tool_result now reads _batch_members to tag the envelope with
+        # every tool in a batch, and it clears the list when a result is fed.
+        # A batch whose result never arrives (the turn was stopped, the chat
+        # deleted, a worker died) leaves the names behind, and the next solo
+        # call would then be tagged with the previous batch's tools. Clearing
+        # it here costs nothing and removes the window entirely.
+        self._batch_members = []
         _blocked = self._repeat_guard(self._pending_action)
         if _blocked is not None:
             self._activity_note(
                 "repeat guard: %s already ran - not repeating"
-                % self._action_label(call)[:110], "gate")
+                % _clip(self._action_label(call), 110), "gate")
             self._pending_action = None
             self._feed_tool_result(_blocked)
             return
@@ -17089,10 +17728,17 @@ class MainWindow(Adw.ApplicationWindow):
             # (GitHub, Wikipedia, SO, …) are held outside the autonomous loop
             # and need the operator's approval via a notification. Redirects are
             # re-validated and output shielded. Single-path (own fetch).
+            # THE CAP LIVES HERE, NOT IN tool_web_read's SIGNATURE.
+            # tool_web_read defaults to 24000, and this call site passed 6000
+            # explicitly — so raising the signature default changed nothing
+            # the app actually does, and pages kept coming back cut at ~6,000
+            # of 16,000+ characters with the model reporting it could only
+            # read the first third. A default is only a default for callers
+            # that omit the argument; this one never did.
             "web_read":          lambda a: self._tool_simple(
                 lambda: self._web_read_gated(
                     a.get("url", a.get("u", "")),
-                    _safe_int(a.get("max_chars", 6000), 6000))),
+                    _safe_int(a.get("max_chars", 24000), 24000))),
             "web_sources":       lambda a: self._tool_simple(tool_web_sources),
             # SEARCH, PROPERLY. Several phrasings, several engines, merged
             # and ranked by cross-engine agreement. Both route their fetches
@@ -17307,6 +17953,30 @@ class MainWindow(Adw.ApplicationWindow):
                 _ext_unavailable("xslt_injection", "exploits") if _exploits is None
                 else lambda: _exploits.xslt_injection(
                     a.get("mode", "detect"), a.get("cmd", a.get("command", "id")))),
+            "jndi_injection":     lambda a: self._tool_simple(
+                _ext_unavailable("jndi_injection", "exploits") if _exploits is None
+                else lambda: _exploits.jndi_injection(
+                    a.get("mode", "detect"),
+                    a.get("host", a.get("callback", a.get("listener", "OOB_HOST"))),
+                    a.get("surface", "all"))),
+            "expression_language_injection": lambda a: self._tool_simple(
+                _ext_unavailable("expression_language_injection", "exploits")
+                if _exploits is None
+                else lambda: _exploits.expression_language_injection(
+                    a.get("engine", a.get("mode", "detect")),
+                    a.get("cmd", a.get("command", "id")))),
+            "http_parameter_pollution": lambda a: self._tool_simple(
+                _ext_unavailable("http_parameter_pollution", "exploits")
+                if _exploits is None
+                else lambda: _exploits.http_parameter_pollution(
+                    a.get("mode", "duplicate"),
+                    a.get("param", a.get("key", a.get("name", "id"))))),
+            "web_cache_deception": lambda a: self._tool_simple(
+                _ext_unavailable("web_cache_deception", "exploits")
+                if _exploits is None
+                else lambda: _exploits.web_cache_deception(
+                    a.get("mode", "probe"),
+                    a.get("path", a.get("url", a.get("target", "/account"))))),
             "parse_scan":         lambda a: self._tool_simple(
                 lambda: tool_parse_scan(
                     a.get("tool", a.get("scanner", a.get("name", ""))),
@@ -17608,8 +18278,10 @@ class MainWindow(Adw.ApplicationWindow):
         }
         # Merge sidecar tools (memory_*, skill_list, skill_run).  Returns an
         # empty dict unless the matching feature is enabled, so stock Basilisk is
-        # unchanged.  skill_write is registered here (not in the sidecar) so
-        # the save goes through Basilisk's own confirm dialog.
+        # unchanged.  skill_write is registered here (not in the sidecar) so the
+        # save runs on the host side, where the sandbox tier and the terminal log
+        # live.  (It used to read "so the save goes through Basilisk's own
+        # confirm dialog" — there is no such dialog; see _tool_skill_write.)
         if getattr(self, "_ext", None):
             try:
                 for _tname, _tfn in self._ext.extra_tools(self).items():
@@ -17691,7 +18363,8 @@ class MainWindow(Adw.ApplicationWindow):
                 self._feed_tool_result(f"NOT RUN — {_argerr}")
                 return
             call.args = _args
-            self.terminal_log(f"→ tool: {call.name}({json.dumps(call.args, separators=(',',':'))[:80]})", "info")
+            self.terminal_log(f"→ tool: {call.name}("
+                              f"{_clip(json.dumps(call.args, separators=(',', ':')), 80)})", "info")
             # Open the feed row HERE — after normalisation, so the row shows
             # the arguments that actually ran, not the ones the model emitted.
             # Closed in _feed_tool_result, the single point every result
@@ -17731,7 +18404,7 @@ class MainWindow(Adw.ApplicationWindow):
                 log(f"tool {call.name} raised: {traceback.format_exc()}")
                 self.terminal_log(
                     f"✗ {call.name} raised {type(_te).__name__}: "
-                    f"{str(_te)[:160]}", "error")
+                    f"{_clip(_te, 160)}", "error")
                 try:
                     self._activity_end(getattr(self, "_activity_sid", 0),
                                        ok=False,
@@ -17777,19 +18450,47 @@ class MainWindow(Adw.ApplicationWindow):
         # below clears it, and tag the envelope with it further down.  Same
         # single hook, same reason: instrumenting thirty-odd dispatch sites is
         # how they drift apart.
+        # ── EVERY TOOL IN THE RESULT, NOT WHICHEVER CAME FIRST ──────────
+        # This split the COMBINED label at its first colon, which works for a
+        # solo call and silently misreads a batch. A batch's label is
+        # "system_info + read_file: ~/a.py", so the split yielded
+        # "system_info + read_file" -- a string that is not a tool name, so:
+        #   * headroom's skip list never matched it, and a batched read_file /
+        #     web_read result (whose entire value is verbatim content) was
+        #     compressed to a few hundred characters; and
+        #   * the _WEB_TOOL_NAMES test below never matched, so a batched
+        #     web_search did not record _last_web_result, and the
+        #     follow-through gate that reads the top search result the host
+        #     already fetched had nothing to read.
+        # Both only broke when the batch's FIRST member took no argument. Order
+        # deciding whether a protection applies is not a protection.
+        #
+        # _batch_members holds one label per call and is cleared in the recall
+        # block's `finally` further down, so the names are captured HERE,
+        # before that runs.
         _tool = ""
+        _tools: List[str] = []
         try:
             _pa = self._pending_action or ""
-            _tool = _pa.split(":", 1)[0].strip() if ":" in _pa else _pa.strip()
+            _labels = list(getattr(self, "_batch_members", None) or [])
+            if not _labels and _pa:
+                _labels = [_pa]
+            for _lb in _labels:
+                _nm = (_lb.split(":", 1)[0].strip() if ":" in _lb
+                       else _lb.strip())
+                if _nm and _nm not in _tools:
+                    _tools.append(_nm)
+            _tool = _tools[0] if _tools else ""
         except Exception:
-            _tool = ""
+            _tool, _tools = "", []
 
         # Keep the most recent web result so the follow-through gate can read
         # the TOP result of a search the host already ran — the fix for the
         # model that searches, gets a page of links, then narrates "let me read
         # a real page" turn after turn without ever emitting web_read.
         try:
-            if str(_tool) in _WEB_TOOL_NAMES and (result_text or "").strip():
+            if (any(str(t) in _WEB_TOOL_NAMES for t in _tools)
+                    and (result_text or "").strip()):
                 self._last_web_result = result_text
         except Exception:
             pass
@@ -17827,10 +18528,23 @@ class MainWindow(Adw.ApplicationWindow):
         # opposite of the `_tools_used_this_request` drift that had to be
         # fixed at v1.1.4.0 because it was written at one of two sites.
         try:
-            _vv = verifier_verdict(_tool, result_text or "")
+            # _tools, not _tool, for the same reason as the two consumers
+            # above. NOT a live bug today: no member of _VERIFY_TOOLS is in
+            # the fast path, so a verifier cannot currently be batched, and
+            # the first name is always the only name. This closes the seam
+            # while it is cheap — adding workspace_verify to the batchable
+            # list later would otherwise silently stop the red flag being set
+            # or cleared, and a gate that fails open fails on exactly the turn
+            # it exists to catch.
+            _vv = ""
+            for _t in (_tools or [_tool]):
+                _vv = verifier_verdict(_t, result_text or "")
+                if _vv:
+                    break
             if _vv:
                 self._verify_red = _vv
-            elif str(_tool or "") in ("workspace_verify", "workspace_health"):
+            elif any(str(_t or "") in ("workspace_verify", "workspace_health")
+                     for _t in (_tools or [_tool])):
                 # A verifier that came back clean CLEARS the flag: the gate
                 # must not hold a turn open over a failure that has since
                 # been fixed.
@@ -17873,7 +18587,12 @@ class MainWindow(Adw.ApplicationWindow):
             #
             # So the envelope stays byte-identical and the identity rides
             # inside it, where adding it can't break a matcher.
-            _src = (_tool or "").strip()
+            # All of them, joined with "+", so a batched envelope can be
+            # recognised by every consumer rather than by whichever tool the
+            # label happened to start with. basilisk_core's _TOOL_RESULT_HDR
+            # already strips `[tool:[^]]*]`, and headroom's _SOURCE_RE accepts
+            # the separated list, so no matcher needs the single-name form.
+            _src = "+".join(t for t in _tools if t) or (_tool or "").strip()
             _hdr = f"[tool: {_src}]\n" if _src else ""
             self.store.add_message(
                 chat_id, "user",
@@ -17937,7 +18656,7 @@ class MainWindow(Adw.ApplicationWindow):
                   "pattern", "name", "host"):
             v = a.get(k)
             if v:
-                return f"{n}: {str(v).strip()[:180]}{_fp}"
+                return f"{n}: {_clip(str(v).strip(), 180)}{_fp}"
         if a:
             try:
                 return (f"{n}: "
@@ -18479,33 +19198,49 @@ class MainWindow(Adw.ApplicationWindow):
                     _bad = str(result.get("error")
                                or result.get("reason") or "failed")
             GLib.idle_add(lambda: self.terminal_log(
-                (f"✗ {name}: {_bad[:120]}" if _bad else "✓ done"),
+                (f"✗ {name}: {_clip(_bad, 120)}" if _bad else "✓ done"),
                 ("error" if _bad else "ok")) or False)
             feed(text)
         self._tool_thread(_bg, name)
 
     def _action_tool(self, name, fn, description):
-        """Run an action tool (one with side effects: launching apps,
-        typing, moving/deleting files).  Honours the SAME 'Confirm every
-        command' toggle the shell `run` tool uses — when it's on, the
-        operator approves via a dialog first; when off (auto mode), the
-        action runs immediately.  Either way the result is fed back to
-        the model."""
+        """Run an action tool (one with side effects: launching apps, typing,
+        moving/deleting files).  The result is fed back to the model.
+
+        This docstring used to describe a "Confirm every command" toggle and an
+        approval dialog — "when it's on, the operator approves first; when off,
+        the action runs immediately".  Neither exists: autonomous operation is
+        the only posture (see _execute_command, which says so), and the body
+        here has called _go(True) unconditionally for a long time.  A docstring
+        describing a gate that is not there is worse than none — it is the first
+        thing you read when you go looking for why something ran unapproved.
+
+        The structural floor is what actually holds: is_catastrophic_command and
+        the sensitive-path read guard sit under every one of these, and they are
+        not advisory.
+
+        `name` is the tool's own name, used for the terminal label — it was
+        accepted and then dropped, so every action tool logged under whatever
+        _dispatching_tool happened to hold."""
         def _go(allow=True, password=None):
             if not allow:
                 self._feed_tool_result(f"operator declined: {description}")
                 return
-            self._tool_simple(fn)
+            self._tool_simple(fn, name=name)
 
-        # No confirmation — autonomous. The action just runs.
         _go(True)
 
     def _tool_skill_write(self, a):
         """Self-written skill.  The model supplies name/code/test/description/
-        capabilities.  Saving is gated by the same confirm dialog the operator
-        uses for commands: on approval the sidecar ast-checks the code, runs
-        its test IN THE SANDBOX, and keeps it only if the test passes.  Nothing
-        executes in Basilisk's own process."""
+        capabilities.  The sidecar ast-checks the code, runs its test IN THE
+        SANDBOX, and keeps it only if the test passes.  Nothing executes in
+        Basilisk's own process.
+
+        There is no approval step — this said "gated by the same confirm dialog
+        the operator uses for commands", and that dialog does not exist.  What
+        makes the save safe is the ast check and the sandboxed test run, both of
+        which happen regardless; the claim about a gate just sent you looking
+        for one."""
         name = str(a.get("name", "")).strip()
         code = str(a.get("code", ""))
         test = str(a.get("test", ""))
@@ -18532,9 +19267,8 @@ class MainWindow(Adw.ApplicationWindow):
                 feed(json.dumps(r, indent=2, default=str))
             self._tool_thread(_bg, f"skill_save {name}")
 
-        descr = (f"save self-written skill '{name}'"
-                 + (f" (caps: {', '.join(caps)})" if caps else "")
-                 + " — sandbox-tested before keeping")
+        # (The description string that used to label the confirm dialog was
+        # computed here and read by nothing once the dialog went.)
         # No confirmation — autonomous. The skill is saved directly (it's still
         # ast-checked and sandbox-tested before being kept, so nothing unsafe
         # runs in Basilisk's own process regardless).
@@ -19010,7 +19744,16 @@ class MainWindow(Adw.ApplicationWindow):
                         _led.record(command, reason, r)
                 except Exception:
                     pass
-                if r.get("ok"):
+                # RAN, WITH OR WITHOUT A ZERO EXIT.  `ok` is rc == 0, so a
+                # command that exited non-zero used to skip every branch that
+                # shows output and land in the `else` below as a bare
+                # `error: None` — the rc, stdout and stderr all thrown away.
+                # A finished process with an exit status is a RESULT, not an
+                # empty failure, whatever the status says.  (`partial` is
+                # excluded: a stall has its own branch and is not a result.)
+                if r.get("ok") or (not r.get("partial")
+                                   and (r.get("rc") is not None
+                                        or r.get("stdout") or r.get("stderr"))):
                     # `.get` throughout, not `r['rc']`.  This runs on a worker
                     # thread whose only job is to produce a tool result; a
                     # KeyError here used to kill the thread, and with it the
@@ -19060,8 +19803,14 @@ class MainWindow(Adw.ApplicationWindow):
                         f"{len(r.get('stdout') or '')} chars of output", "error")
                     out = "\n".join(parts)
                 else:
-                    out = f"$ {command}\nerror: {r.get('error')}"
-                    self.terminal_log(f"✗ {r.get('error')}", "error")
+                    # Genuinely nothing ran: a gate refusal, a startup failure,
+                    # or an executor that returned no status and no bytes. Never
+                    # emit the literal `error: None` — name what happened.
+                    _err = (r.get("error") or r.get("diagnosis")
+                            or "the command produced no output and no exit "
+                               "status — the executor returned nothing")
+                    out = f"$ {command}\nerror: {_err}"
+                    self.terminal_log(f"✗ {_err}", "error")
                 feed(out)
             self._tool_thread(_bg, f"run {command.strip().split()[0]}"
                               if command.strip() else "run")
@@ -19424,6 +20173,22 @@ class MainWindow(Adw.ApplicationWindow):
     _ATTACH_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp",
                           ".bmp", ".svg"}
 
+    # How much of an attached text file is folded into the message.
+    #
+    # This was 40,000 bytes -- HALF of tool_read_file's own default of 80,000,
+    # passed explicitly, which is the same shape as the web_read cap that sat
+    # at 6,000 while its default said 24,000: the default advertises the
+    # limit, the call site IS the limit. And _finish_attach said nothing about
+    # a cut, so attaching a 120 KB source file put its first 40 KB in a fenced
+    # block under "[attached: /path]" and the model reasoned about a third of a
+    # file believing it had the whole thing.
+    #
+    # 200 KB is roughly 5,000 lines of source -- an attachment is a file the
+    # operator deliberately picked, so it should arrive whole. Anything past
+    # that is ANNOUNCED in the message body now rather than silently dropped,
+    # and the context compressor handles the size if the model is small.
+    _ATTACH_MAX_BYTES = 200_000
+
     def _attach_file(self, path):
         if not path:
             self._show_toast("Could not get file path.")
@@ -19439,7 +20204,7 @@ class MainWindow(Adw.ApplicationWindow):
             return
         # Text-like file: read its contents into the message.
         def _bg():
-            r = tool_read_file(path, max_bytes=40_000)
+            r = tool_read_file(path, max_bytes=self._ATTACH_MAX_BYTES)
             GLib.idle_add(self._finish_attach, path, r)
         threading.Thread(target=_bg, daemon=True).start()
 
@@ -19447,10 +20212,23 @@ class MainWindow(Adw.ApplicationWindow):
         if not r.get("ok"):
             self._show_toast(f"Read error: {r.get('error')}")
             return False
-        body = r["content"]
+        body = r.get("content", "")
+        # A TRUNCATED ATTACHMENT HAS TO SAY SO. The read is capped; before this
+        # the cut was invisible -- same fenced block, same "[attached: path]"
+        # header, just less file. A model cannot ask for the rest of something
+        # it does not know was shortened.
+        note = ""
+        if r.get("truncated"):
+            note = (f"\n[NOTE: this attachment is TRUNCATED - the first "
+                    f"{len(body):,} characters of a {r.get('size', 0):,}-byte "
+                    f"file. If you need the rest, read it with read_file "
+                    f"(or open its folder as a workspace and page through "
+                    f"it); do NOT assume what is below is the whole file.]")
         self._attach_add("file", path,
-                         f"[attached: {path}]\n```\n{body}\n```")
-        self._show_toast(f"Attached: {os.path.basename(path)}")
+                         f"[attached: {path}]{note}\n```\n{body}\n```")
+        self._show_toast(
+            f"Attached: {os.path.basename(path)}"
+            + (" (truncated)" if r.get("truncated") else ""))
         return False
 
     # ── history ─────────────────────────────────────────────────
@@ -20178,8 +20956,9 @@ class BasiliskApp(Adw.Application):
         _UI_SCALE = _detect_ui_scale()
         # AFTER scale is set, derive viewport-dependent metrics.
         _compute_viewport_metrics()
-        self.css_provider.load_from_data(_scale_css(CSS, _UI_SCALE))
-        log(f"ui_scale = {_UI_SCALE:.2f}")
+        self._theme = _read_theme_setting()
+        self.css_provider.load_from_data(_themed_css(self._theme, _UI_SCALE))
+        log(f"ui_scale = {_UI_SCALE:.2f}  theme = {self._theme}")
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), self.css_provider,
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -20198,10 +20977,29 @@ class BasiliskApp(Adw.Application):
             # 0 (or out-of-range) means "use auto-detect"
             _UI_SCALE = _detect_ui_scale()
         try:
-            self.css_provider.load_from_data(_scale_css(CSS, _UI_SCALE))
+            self.css_provider.load_from_data(
+                _themed_css(getattr(self, "_theme", DEFAULT_THEME), _UI_SCALE))
             log(f"ui_scale reloaded → {_UI_SCALE:.2f}")
         except Exception as e:
             log(f"reload_css failed: {e}")
+
+    def apply_theme(self, name: str):
+        """Switch theme live, no restart. Called from the Settings dropdown.
+
+        Reloads the SAME provider that do_startup installed, so the swap is one
+        re-resolve rather than a second provider stacked on the first — two
+        providers at the same priority would leave whichever loaded last
+        winning per-property, which is how a half-recoloured window happens.
+        """
+        name = (name or "").strip().lower()
+        if name not in THEMES:
+            name = DEFAULT_THEME
+        self._theme = name
+        try:
+            self.css_provider.load_from_data(_themed_css(name, _UI_SCALE))
+            log(f"theme → {name}")
+        except Exception as e:
+            log(f"apply_theme({name}) failed: {e}")
 
     def do_activate(self):
         # Already running (second activation) → just present the window.
@@ -20420,21 +21218,420 @@ def _scaled(n: int, floor: int = 1) -> int:
     return max(floor, int(round(n * _UI_SCALE)))
 
 
-_PX_RE = re.compile(r'(\d+)px')
+# THE WHOLE NUMBER, DECIMAL PART INCLUDED. This was r'(\d+)px', which in
+# "0.8px" matches only the "8" — so _scale_css read a 0.8px hairline as EIGHT
+# pixels, scaled that, and pasted the result back after the "0.", turning
+# 0.8px into 0.12px at ui_scale 1.5. A 7x shrink, in the wrong direction, on
+# every sub-pixel value in the sheet; "10.5px" grew by 0.3px instead of 50%
+# for the same reason. Seven values were affected, and only at a ui_scale
+# other than 1.0, which is why nothing caught it.
+#
+# The lookbehind stops it matching inside an already-matched number.
+_PX_RE = re.compile(r'(?<![\d.])(\d*\.?\d+)px')
+
+
+# ═════════════════════════════════════════════════════════════════════
+# THEMES — recolour the one stylesheet instead of forking it
+# ═════════════════════════════════════════════════════════════════════
+# GTK CSS has no variables across rules, which is why the palette above is
+# inlined by hand — and it is inlined ~250 times. The obvious way to add a
+# second theme is to copy the whole 2,000-line stylesheet and recolour the
+# copy, and that is the wrong way: the two diverge on the first widget anyone
+# adds, and from then on one theme silently misses every new rule.
+#
+# So there is still exactly ONE stylesheet, authored in the original ember
+# palette, and a theme is a SUBSTITUTION applied to it at load time. Adding a
+# theme is a dict of colour pairs; it cannot miss a rule, because it does not
+# know what rules exist. `ember` is the identity (the stylesheet as written),
+# which is what keeps the original theme bit-for-bit what it always was.
+#
+# Picking the replacements is not free-form. Each one keeps the LIGHTNESS of
+# the colour it replaces and moves only hue/saturation, because the stylesheet
+# encodes its depth hierarchy (bg < surface < card < line) in lightness steps,
+# and a substitution that flattens those steps loses the card edges and the
+# focus rings. The accent keeps its two-tone relationship (deep / bright /
+# fill) for the same reason.
+#
+# Semantic colours are NOT themed: danger red #e5484d, warning amber #f0a500,
+# success green #2ecc71 stay put in every theme. They have to stop reading as
+# decoration — a destructive-action button that matches the theme is a button
+# nobody reads.
+# ── the ember palette, as authored in CSS above ──────────────────────
+# Every theme is expressed as a substitution over THESE values, so a theme
+# cannot miss a rule: it does not know what rules exist.
+_EMBER_NEUTRALS = (                     # darkest -> lightest; the depth ladder
+    "#0a090a",      # base bg
+    "#0d0d0c",      # sidebar
+    "#11100f",      # surfaces / view / headerbar / popover / dialog
+    "#171716",      # card
+    "#232120",      # lines / borders
+)
+_EMBER_INK = (
+    "#dfdedb",      # text
+    "#8e8c88",      # dim text
+    "#e8e7e6", "#e8e6e5", "#b8b8b3", "#b8b6b2",   # off-whites / mid greys
+)
+_EMBER_ACCENT = ("#a94f34", "#d97757", "#c15f3c")   # deep, bright, fill
+_EMBER_SCRIMS = ("rgba(17, 16, 15", "rgba(23, 23, 22", "rgba(13, 13, 12")
+
+
+def _hex_to_rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+
+def _rgb_to_hex(r, g, b):
+    return "#%02x%02x%02x" % tuple(
+        max(0, min(255, int(round(c * 255)))) for c in (r, g, b))
+
+
+def _tint(hexcolor, hue_deg, sat):
+    """Re-hue a colour while keeping its lightness.
+
+    Used for the LIGHT values only — body text and the off-whites. Those sit
+    around L=0.55-0.90, where there is plenty of room for chroma, so pinning
+    lightness and moving hue gives exactly the intended result: the same
+    legibility, a cooler or warmer cast.
+
+    It is NOT used for the dark surfaces. See _shade.
+    """
+    import colorsys
+    r, g, b = _hex_to_rgb(hexcolor)
+    _h, l, _s = colorsys.rgb_to_hls(r, g, b)
+    return _rgb_to_hex(*colorsys.hls_to_rgb((hue_deg % 360) / 360.0, l, sat))
+
+
+# The surface ladder, as LIGHTNESS values: bg, sidebar, surface, card, line.
+#
+# WHY THIS EXISTS, AND WHY PINNING EMBER'S OWN LIGHTNESS WAS WRONG.
+# The first version of this generator re-hued each ember neutral while keeping
+# its exact lightness, on the reasoning that the depth hierarchy lives in those
+# lightness steps. The hierarchy survived — and the themes were invisible.
+# Ember's base is #0a090a, i.e. L=0.035, and at three per cent lightness there
+# is almost no room for chroma: every hue at that L is the same near-black.
+# Measured against ember, the surfaces moved by 1-13 of 255 per channel, which
+# on a real screen is nothing. The accent changed and the other 90% of the
+# window did not, so every theme looked like ember with a different highlight.
+#
+# So the ladder is declared here instead of inherited: slightly lifted, so the
+# saturation below has somewhere to live, and still strictly increasing, which
+# is what keeps card edges and focus rings visible. Same ladder for every
+# theme, so they all share one depth hierarchy and differ only in hue — which
+# was the point of generating them in the first place.
+#
+# These values put the surfaces 15-63 per channel away from ember while body
+# text still clears 14:1 on the base. Both are asserted in tests/test_themes.py
+# so neither can quietly regress.
+_NEUTRAL_LADDER = (0.062, 0.082, 0.108, 0.155, 0.235)
+
+
+def _shade(hue_deg, light, sat):
+    """One rung of the surface ladder, in a theme's hue."""
+    import colorsys
+    return _rgb_to_hex(
+        *colorsys.hls_to_rgb((hue_deg % 360) / 360.0, light, sat))
+
+
+# (key, label, neutral hue, neutral saturation, ink saturation, accent triad)
+#
+# Accents are hand-picked rather than generated: they carry text and have to
+# clear contrast on their own (white on the FILL colour sits near 5:1 in each
+# theme), and their deep/bright/fill relationship is a design choice, not a
+# rotation. Neutrals and inks are derived.
+#
+# No accent is allowed to land on a semantic colour. danger #e5484d, warning
+# amber #f0a500 and success green #2ecc71 are NOT themed — they must stop
+# reading as decoration, because a destructive-action button that matches the
+# theme is a button nobody reads. That is why there is no blood-red or pure
+# amber theme here: `rose` goes magenta and `brass` goes desaturated bronze
+# specifically so neither can be mistaken for danger or warning, and `venom`
+# is a lime well off emerald #2ecc71.
+# venom's and brass's FILL colours are a step darker than their deep
+# colour would suggest. Lime and bronze are intrinsically light, and the
+# fill carries white button text: at the obvious values (#6f9420, #a37f26)
+# white sat at 3.5:1 and 3.7:1, i.e. the one place in the theme where the
+# label would be hard to read. Darkened until white clears ~4.8:1 and 5.0:1.
+# The 7th field is BLACK_FLOOR, and it is what makes a theme genuinely two
+# TONE rather than one hue applied to everything.
+#
+# Every theme above this note maps the whole stylesheet into a single hue, so
+# "black + dark purple" names the intent, not the result: at these lightnesses
+# a single-hue sheet reads as one colour with a lighter version of itself for
+# the panels. Honest description, and it is why `forest` exists.
+#
+# EVERY COLOURED THEME SETS ONE. The first eight did not, and the result was
+# a window where the canvas, the panels and the borders were three
+# lightnesses of the same hue — accurate to the code and not what anyone
+# means by a two-colour theme. slate is the exception on purpose: it is the
+# monochrome option, and "black plus grey" is not a split.
+#
+# A non-zero black_floor says: any colour DARKER than this lightness stays
+# NEUTRAL BLACK (saturation ~0.02) instead of taking the theme hue. The hue
+# then appears only on what sits above that line — the raised surfaces, the
+# cards, the borders, the chips, the accent — so the window is black canvas
+# with coloured panels on it, two tones you can point at, not one.
+# SURFACE SATURATION IS LOW ON PURPOSE, and the number is not a taste claim.
+# Measured from the panels of dark themes people actually like: Tokyo Night
+# 0.24-0.26, Catppuccin Mocha 0.16-0.21, Nord 0.16-0.17, One Dark 0.15,
+# Dracula 0.14. Mean 0.24 if Solarized's outlier 0.81 is included, lower if
+# not. This file shipped its panels at 0.44-0.58 -- two to three times that --
+# which is the difference between a theme that is restful to sit in front of
+# all day and one that is merely colourful.
+#
+# 0.34 rather than the 0.24 those themes average, and the reason is arithmetic
+# rather than preference: each of them ships ONE palette, this ships nine, and
+# nine hues have to stay tellable apart at L=0.06 where every hue converges on
+# black. The hues are also spread evenly (40/95/150/195/240/285/330, no gap
+# under 45 degrees) so the separation comes from hue first and saturation only
+# as far as it must -- 0.34 is where all 21 pairs clear a visible margin.
+# Still well under the 0.44-0.58 this file shipped, which was the complaint.
+#
+# The accents are deliberately NOT lowered with them. Muted surfaces under a
+# saturated accent is the pattern every theme in that list uses: the colour
+# then means something (this is focused, this is a link, this is dangerous)
+# instead of being everywhere at once.
+_THEME_SPECS = (
+    ("ember",    "Ember — warm charcoal + clay (original)",
+     None, 0, 0, None, 0.0),
+    ("violet",   "Violet — black + dark purple",
+     285, 0.34, 0.14, ("#6b34b8", "#a87af0", "#7c3aed"), 0.100),
+    ("midnight", "Midnight — black + deep blue",
+     240, 0.34, 0.14, ("#2a5cad", "#6aa5f5", "#3568c4"), 0.100),
+    ("abyss",    "Abyss — black + teal",
+     # teal is light for its hue: white on #15868f sat at 4.3:1, the one
+     # token below the 4.5 UI-text floor. #11737b clears it at 5.6.
+     195, 0.34, 0.14, ("#10767f", "#45c7d1", "#11737b"), 0.100),
+    ("rose",     "Rose — black + magenta",
+     330, 0.34, 0.14, ("#a0276b", "#ee6fab", "#bd3180"), 0.100),
+    ("venom",    "Venom — black + toxic lime",
+     95,  0.34, 0.14, ("#4d6b12", "#a9d94e", "#5e7d1b"), 0.100),
+    ("brass",    "Brass — black + bronze",
+     40,  0.34, 0.14, ("#6b5014", "#d9b55e", "#8a6a1f"), 0.100),
+    ("slate",    "Slate — black + cool grey (no accent hue)",
+     # slate is the monochrome option, so its saturation is the lowest
+     # here by design — but it still has to be TELLABLE from ember, which
+     # is itself near-neutral. 0.13 left the two within 8/255 on the base
+     # surface. 0.22 reads as a cool grey against ember's warm charcoal,
+     # which is the distinction that makes it worth offering at all.
+     215, 0.18, 0.09, ("#474d57", "#9aa2b0", "#585f6c"), 0.0),
+    # TWO-TONE. black_floor=0.100 puts the ladder's two deepest rungs (the base
+    # background and the sidebar, at L 0.062 and 0.082) below the line, so they
+    # stay true neutral black; the surface, card and border rungs (0.108, 0.155,
+    # 0.235) sit above it and take the green. The result is a black window with
+    # dark-green panels, borders and chips — the two tones are on screen at the
+    # same time, which is the thing the single-hue themes do not do.
+    ("forest",   "Forest \u2014 black + dark green (two-tone)",
+     150, 0.34, 0.10, ("#1d6b36", "#4fcc7a", "#1b7a3c"), 0.100),
+)
+
+
+def _build_theme(hue, nsat, isat, accent, black_floor=0.0):
+    """The substitution map for one theme. Empty for ember (the identity)."""
+    if hue is None or not accent:
+        return {}
+    table = {}
+    # Dark surfaces: the declared ladder, in this theme's hue.
+    for _i, c in enumerate(_EMBER_NEUTRALS):
+        _l = _NEUTRAL_LADDER[_i]
+        # Below the floor the rung stays black; above it, it takes the hue.
+        #
+        # THE BLACK RUNGS ARE ALSO PUSHED DOWN, and that is not cosmetic.
+        # Relative luminance is not HSL lightness: blue contributes 7% of
+        # perceived brightness against green's 72%, so a saturated violet at
+        # L=0.108 is DIMMER than a neutral grey at L=0.082. Leaving the black
+        # rungs at their ladder height therefore inverted the depth hierarchy
+        # for the cooler themes — the sidebar read as brighter than the
+        # surface sitting on top of it, which is precisely the defect the
+        # ladder exists to prevent. Dropping them to 55% restores a true black
+        # canvas that every hue can sit above, and makes the two tones read
+        # further apart, which is the point of the floor in the first place.
+        table[c] = (_shade(hue, _l * 0.55, 0.02)
+                    if black_floor and _l < black_floor
+                    else _shade(hue, _l, nsat))
+    # Light values: lightness-preserving, so text legibility is untouched.
+    for c in _EMBER_INK:
+        table[c] = _tint(c, hue, isat)
+    for old, new in zip(_EMBER_ACCENT, accent):
+        table[old] = new
+    # The coral glow: one entry covers all ~45 opacities the stylesheet uses,
+    # because the alpha is left alone by the rgba rewrite in _retint_css.
+    _ar, _ag, _ab = (int(accent[1].lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+    table["rgba(217, 119, 87"] = "rgba(%d, %d, %d" % (_ar, _ag, _ab)
+    # Neutral scrims follow their solid counterparts.
+    for key, solid in zip(_EMBER_SCRIMS, ("#11100f", "#171716", "#0d0d0c")):
+        t = table[solid].lstrip("#")
+        table[key] = "rgba(%d, %d, %d" % tuple(
+            int(t[i:i + 2], 16) for i in (0, 2, 4))
+    return table
+
+
+# name -> (label for the settings dropdown, substitution map)
+THEMES = {k: (label, _build_theme(hue, nsat, isat, acc, bf))
+          for k, label, hue, nsat, isat, acc, bf in _THEME_SPECS}
+THEME_ORDER = tuple(k for k, *_ in _THEME_SPECS)
+# The full spec by key, so _retint_css can reach hue/saturation directly
+# instead of trying to infer them back out of the substitution table.
+_THEME_BY_KEY = {spec[0]: spec for spec in _THEME_SPECS}
+DEFAULT_THEME = "violet"
+
+# rgba() keys omit the alpha so one entry covers every opacity in the
+# stylesheet. Matched case-insensitively, tolerant of spacing.
+_RGBA_KEY_RE = re.compile(r"^rgba\(\s*\d+,\s*\d+,\s*\d+$")
+
+
+def _read_theme_setting() -> str:
+    """The operator's chosen theme, read before the window exists.
+
+    do_startup installs the stylesheet before MainWindow loads settings, so
+    this reads the file directly rather than waiting for self.settings — a
+    first paint in the wrong theme then a correction is a visible flash.
+    """
+    try:
+        name = str((load_settings() or {}).get("theme", "")).strip().lower()
+    except Exception:
+        name = ""
+    return name if name in THEMES else DEFAULT_THEME
+
+
+# ── COLOURS THAT ARE NEVER THEMED ────────────────────────────────────
+# Semantic: danger red, warning amber, success green. A destructive-action
+# button that matches the theme is a button nobody reads.
+_SEMANTIC_KEEP = {"#e5484d", "#f0a500", "#2ecc71", "#0a090a"}
+# Structural: pure black and pure white are shadows, scrims and overlays, not
+# surfaces. Re-hueing a drop shadow tints every edge in the window and looks
+# like a rendering fault, so they are left exactly as written.
+_STRUCTURAL_RGB = {(0, 0, 0), (255, 255, 255)}
+
+
+def _recolour(r, g, b, hue, nsat, isat, asat, black_floor=0.0):
+    """Move one arbitrary colour into the theme's hue family.
+
+    THE TABLE-DRIVEN VERSION COVERED 31% OF THE STYLESHEET, AND THAT IS WHY
+    THE THEMES LOOKED HALF-APPLIED. A hand-written map can only recolour the
+    values somebody remembered to list — it listed 14 — while the stylesheet
+    actually carries 250 distinct hex colours and 928 rgba() uses across the
+    frame, the sidebar, the composer, the chips, every button state, the
+    scrollbars and the terminal. Everything unlisted stayed ember, so each
+    theme was a recoloured accent sitting in an ember window.
+
+    So nothing is listed any more: every colour in the sheet is transformed.
+    Coverage is total by construction, and a widget added tomorrow is themed
+    the day it is written.
+
+    The transform is lightness-aware, because one rule cannot serve all three
+    jobs a colour does here:
+      · DARK (L < 0.30) — surfaces, frame, borders. Lifted slightly and given
+        real saturation, because at ember's 3-9% lightness there is no room
+        for chroma and a pure hue rotation is invisible (measured: 1-13 of 255
+        per channel, i.e. nothing).
+      · LIGHT (L > 0.70) — body text and off-whites. Lightness preserved
+        exactly, barely any saturation: legibility must not move.
+      · MID — accents, icons, chips, hovers. Lightness preserved, saturation
+        raised to carry the theme's identity.
+    Alpha is never touched, so every shadow, scrim and glow keeps its weight.
+    """
+    import colorsys
+    h, l, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+    # ── TWO-TONE: everything under the floor stays BLACK ──────────────
+    # Applied here as well as in the ladder, or the effect would be five
+    # recoloured tokens inside an otherwise fully green sheet. The floor is
+    # compared against the LIFTED lightness, the same value the dark band
+    # below produces, so the line falls in the same place for an arbitrary
+    # colour as it does for a ladder rung.
+    if black_floor and (l * 1.22 + 0.020) < black_floor:
+        nr, ng, nb = colorsys.hls_to_rgb((hue % 360) / 360.0,
+                                         (l * 1.22 + 0.020) * 0.55, 0.02)
+        return (max(0, min(255, round(nr * 255))),
+                max(0, min(255, round(ng * 255))),
+                max(0, min(255, round(nb * 255))))
+    if l < 0.30:
+        # Lift so chroma is visible, but keep the ordering of the depth steps:
+        # a monotonic function of l cannot reorder them.
+        nl, ns = min(0.46, l * 1.22 + 0.020), nsat
+    elif l > 0.70:
+        nl, ns = l, isat
+    else:
+        nl, ns = l, max(s, asat)
+    nr, ng, nb = colorsys.hls_to_rgb((hue % 360) / 360.0, nl, ns)
+    return (max(0, min(255, round(nr * 255))),
+            max(0, min(255, round(ng * 255))),
+            max(0, min(255, round(nb * 255))))
+
+
+def _retint_css(css_bytes: bytes, theme: str) -> bytes:
+    """Recolour the whole stylesheet for `theme`. ember => unchanged."""
+    key = (theme or "").strip().lower()
+    spec = _THEME_BY_KEY.get(key)
+    if spec is None or not THEMES.get(key, ("", {}))[1]:
+        return css_bytes                      # ember, or an unknown name
+    _k, _label, hue, nsat, isat, accent, black_floor = spec
+    table = THEMES[key][1]
+    # Accent saturation drives the MID band, so chips and icons read as the
+    # theme rather than as washed-out grey.
+    import colorsys
+    _ar, _ag, _ab = (int(accent[1].lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+    asat = colorsys.rgb_to_hls(_ar / 255.0, _ag / 255.0, _ab / 255.0)[2]
+    text = css_bytes.decode("utf-8")
+
+    def _hex_sub(m):
+        hx = m.group(0).lower()
+        if hx in _SEMANTIC_KEEP:
+            return m.group(0)
+        if hx in table:                        # exact ladder / accent value
+            return table[hx]
+        r, g, b = (int(hx[i:i + 2], 16) for i in (1, 3, 5))
+        if (r, g, b) in _STRUCTURAL_RGB:
+            return m.group(0)
+        return "#%02x%02x%02x" % _recolour(r, g, b, hue, nsat, isat,
+                                            asat, black_floor)
+
+    text = re.sub(r"#[0-9a-fA-F]{6}\b", _hex_sub, text)
+
+    def _rgba_sub(m):
+        r, g, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if (r, g, b) in _STRUCTURAL_RGB:
+            return m.group(0)
+        if "#%02x%02x%02x" % (r, g, b) in _SEMANTIC_KEEP:
+            return m.group(0)
+        nr, ng, nb = _recolour(r, g, b, hue, nsat, isat, asat,
+                               black_floor)
+        return "rgba(%d, %d, %d," % (nr, ng, nb)
+
+    text = re.sub(r"rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,",
+                  _rgba_sub, text)
+    return text.encode("utf-8")
+
+
+
+def _themed_css(theme: str, scale: float) -> bytes:
+    """The stylesheet as it should be loaded: recoloured, then scaled."""
+    return _scale_css(_retint_css(CSS, theme), scale)
 
 
 def _scale_css(css_bytes: bytes, scale: float) -> bytes:
     """Multiply every Npx in the CSS by `scale`, with a sane floor so
-    border-widths and 1px lines don't disappear."""
+    border-widths and 1px lines don't disappear.
+
+    Handles fractional values (0.5px, 10.5px) as the single numbers they are —
+    see _PX_RE, which used to see only the digits after the decimal point.
+    Anything at or below 2px is left exactly as written: that is the hairline
+    rule, and it now covers 0.5px and 1.4px rather than mangling them."""
     if abs(scale - 1.0) < 0.01:
         return css_bytes
     text = css_bytes.decode("utf-8")
     def repl(m):
-        n = int(m.group(1))
+        raw = m.group(1)
+        try:
+            n = float(raw)
+        except ValueError:                      # pragma: no cover
+            return m.group(0)
         if n <= 2:
-            return f"{n}px"   # don't scale 1px/2px borders
-        scaled = max(1, int(round(n * scale)))
-        return f"{scaled}px"
+            return f"{raw}px"  # hairlines (1px, 2px, 0.5px) stay as written
+        scaled = max(1.0, n * scale)
+        # Integral in, integral out — a 16px font must not become "24.0px".
+        if abs(scaled - round(scaled)) < 0.05:
+            return f"{int(round(scaled))}px"
+        return f"{round(scaled, 1):g}px"
     return _PX_RE.sub(repl, text).encode("utf-8")
 
 

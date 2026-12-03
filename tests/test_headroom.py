@@ -51,6 +51,21 @@ ck("disabled → untouched", out2==msgs and st2["enabled"]==False)
 ck("None input safe", h.compress_messages(None)[0] is None)
 ck("empty list safe", h.compress_messages([])[0]==[])
 ck("non-string content safe", h.compress_messages([{"role":"user","content":{"x":1}}])[0] is not None)
+# the docstring promises "never raises" — a corrupted history (a non-dict row)
+# and a non-dict `settings` must be tolerated, not crash the whole turn's
+# context pass. Each must return WITHOUT raising.
+for _bad in ([None], [42], ["str"], [None, {"role":"user","content":"hi"}]):
+    try:
+        _o, _ = h.compress_messages(_bad, {"headroom_enabled": True})
+        ck(f"non-dict message element safe ({_bad!r:.20})", _o == _bad)
+    except Exception as _e:
+        ck(f"non-dict message element safe ({_bad!r:.20})", False)
+for _bs in ("x", 42, ["not","a","dict"]):
+    try:
+        h.compress_messages([{"role":"user","content":"hi"}], _bs)
+        ck(f"non-dict settings safe ({_bs!r:.12})", True)
+    except Exception:
+        ck(f"non-dict settings safe ({_bs!r:.12})", False)
 
 # a block already small is left alone
 small = "<tool_result>\nok done\n</tool_result>"

@@ -439,8 +439,13 @@ def _teardown() -> None:
 
 def shutdown() -> None:
     """Close the browser if one is running. Safe any time, from any thread,
-    twice."""
-    global _WORKER
+    twice.
+
+    No `global _WORKER` here on purpose: this function only READS the handle.
+    The worker clears it to None from inside _worker_loop as it exits, and
+    _ensure_worker restarts on `is None or not is_alive()`, so a shutdown
+    followed by a fetch gets a fresh worker either way. The bare `global` that
+    used to sit here declared an assignment that never happened."""
     with _WORKER_LOCK:
         w = _WORKER
     if w is not None and w.is_alive():
@@ -542,7 +547,18 @@ def fetch(url: str,
                         # Dropping them is most of the speed of this path.
                         return route.abort()
                 except Exception:
-                    pass
+                    # The floor could not decide (host_ok raised on a malformed
+                    # host, an IDNA/IPv6 form, a DNS error during IP-resolution,
+                    # …). FAIL CLOSED: a request we cannot vet never leaves.
+                    # Failing open here would void the whole "floor on every
+                    # request" guarantee on any predicate error — the classic
+                    # SSRF bypass.
+                    try:
+                        if len(blocked) < 20:
+                            blocked.append((request.url or "")[:200])
+                        return route.abort()
+                    except Exception:
+                        return None
                 try:
                     return route.continue_()
                 except Exception:
@@ -594,7 +610,7 @@ def fetch(url: str,
                 # is dropped here; the next call then relaunches cleanly.
                 _teardown()
             return {"ok": False, "engine": _STATE.get("engine", ""),
-                    "error": f"browser fetch failed: {msg[:300]}"}
+                    "error": f"browser fetch failed: {msg[:299]}\u2026" if len(msg) > 300 else f"browser fetch failed: {msg}"}
         finally:
             if ctx is not None:
                 try:

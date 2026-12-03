@@ -293,7 +293,18 @@ def _safe_members(zf: zipfile.ZipFile, dest: str) -> Tuple[List[zipfile.ZipInfo]
     total = 0
     real_dest = os.path.realpath(dest)
 
-    for info in zf.infolist():
+    # A CAP THAT BREAKS THE LOOP HIDES EVERYTHING AFTER IT.
+    # The two caps below `break`, and each appended ONE rejection line -- for
+    # the entry that happened to trip it. A 50,001-file archive therefore
+    # imported 40,000 files and reported "1 rejected", with the other 10,001
+    # entries never mentioned: the model then searches the tree, does not find
+    # a function, and concludes it does not exist. The index is recorded here
+    # so the caller can say how many entries were left out and that the import
+    # is PARTIAL.
+    _infos = zf.infolist()
+    _cap_at = -1
+
+    for _idx, info in enumerate(_infos):
         name = info.filename
 
         # Directory entries are fine; we create dirs ourselves anyway.
@@ -345,14 +356,24 @@ def _safe_members(zf: zipfile.ZipFile, dest: str) -> Tuple[List[zipfile.ZipInfo]
                 continue
         total += info.file_size
         if total > MAX_TOTAL_UNPACKED:
-            rejected.append(f"{name} (total unpacked size cap reached)")
+            rejected.append(
+                f"{name} (total unpacked size cap "
+                f"{MAX_TOTAL_UNPACKED / 1e9:.1f} GB reached)")
+            _cap_at = _idx
             break
         if len(accepted) >= MAX_FILES:
             rejected.append(f"{name} (file-count cap {MAX_FILES} reached)")
+            _cap_at = _idx
             break
 
         accepted.append(info)
 
+    if _cap_at >= 0:
+        _left = len(_infos) - _cap_at - 1
+        if _left > 0:
+            rejected.append(
+                f"[{_left} further entries NOT examined or imported - the "
+                f"cap stopped the scan here]")
     return accepted, rejected
 
 
@@ -395,9 +416,25 @@ def import_zip(zip_path: str, name: str = "") -> Dict[str, Any]:
             # never going to be written and its integrity is irrelevant.
             members, rejected = _safe_members(zf, str(tree))
             if not members:
+                # NAME THE REASON. This used to say only "archive contained
+                # no extractable files", which reads as "the zip was empty"
+                # — so a zip refused for zip slip, an absolute path, a
+                # symlink entry or a compression ratio looked like a broken
+                # download, and the operator re-downloaded it. The reasons
+                # were already collected one line above; they just never
+                # reached the headline.
+                _why = ""
+                if rejected:
+                    _first = rejected[0]
+                    _why = (f" — every entry was refused; the first is: "
+                            f"{_first}"
+                            + (f" (and {len(rejected) - 1} more)"
+                               if len(rejected) > 1 else ""))
                 return {"ok": False,
-                        "error": "archive contained no extractable files",
-                        "rejected": rejected[:40]}
+                        "error": f"nothing in this archive could be "
+                                 f"extracted safely{_why}",
+                        "rejected": rejected[:40],
+                        "rejected_count": len(rejected)}
             # Same guarantee testzip gave -- corruption is found before a
             # single byte is written -- at the cost of the accepted set
             # only, and streamed rather than materialised.
@@ -468,6 +505,27 @@ def import_zip(zip_path: str, name: str = "") -> Dict[str, Any]:
             out["rejected_count"] = len(rejected)
             out["note"] = ("Some entries were refused for safety — see "
                            "`rejected`. Nothing was written for those.")
+            # A CAP IS NOT A SAFETY REFUSAL, IT IS A TRUNCATED IMPORT.
+            # Both read as "some entries were refused" before this, and the
+            # difference matters: a refused symlink costs nothing, while a
+            # file-count cap means the tree in front of the model is not the
+            # repo. Say so in the words the model will act on.
+            _cut = next((r for r in rejected
+                         if "cap" in r and "reached" in r), "")
+            if _cut:
+                _left = next((r for r in rejected
+                              if r.startswith("[") and "further entries" in r),
+                             "")
+                out["truncated"] = True
+                out["note"] = (
+                    "PARTIAL IMPORT — a hard cap stopped the unpack, so this "
+                    "workspace is NOT the whole archive: " + _cut
+                    + (" " + _left if _left else "")
+                    + ". Do NOT conclude that something is absent from the "
+                      "repo because you cannot find it here; what is missing "
+                      "was never unpacked. Work on a smaller subtree, or "
+                      "unpack the archive yourself and open the folder."
+                )
         if secrets:
             # Surfaced, not read.  The operator decides.
             out["possible_secrets"] = secrets[:20]
@@ -525,7 +583,18 @@ def import_dir(path: str, name: str = "") -> Dict[str, Any]:
         total = 0
         secrets: List[str] = []
         skipped: List[str] = []
+        # SAME BUG AS THE ZIP PATH, ONE DOOR ALONG, AND LEAKIER. The two caps
+        # below `break`, but that only leaves the INNER `for fn` loop -- so
+        # os.walk carried on through the whole tree, re-tripping the cap and
+        # appending one more skip line per directory, while the result still
+        # came back ok:True with nothing but a "Working on a COPY" note. A
+        # 60,000-file checkout opened as a 40,000-file workspace that looked
+        # complete, and the model then reported code as absent because the
+        # files holding it were never copied.
+        _capped = ""
         for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+            if _capped:
+                break
             dirnames[:] = [d for d in dirnames
                            if d not in SKIP_DIRS
                            and not os.path.islink(os.path.join(dirpath, d))]
@@ -544,10 +613,15 @@ def import_dir(path: str, name: str = "") -> Dict[str, Any]:
                     skipped.append(f"{rel} (not a regular file)")
                     continue
                 if count >= MAX_FILES:
-                    skipped.append(f"{rel} (file-count cap {MAX_FILES})")
+                    _capped = (f"file-count cap {MAX_FILES} reached at "
+                               f"{rel}")
+                    skipped.append(f"{rel} ({_capped})")
                     break
                 if total + st.st_size > MAX_TOTAL_UNPACKED:
-                    skipped.append(f"{rel} (total size cap)")
+                    _capped = (f"total size cap "
+                               f"{MAX_TOTAL_UNPACKED / 1e9:.1f} GB reached "
+                               f"at {rel}")
+                    skipped.append(f"{rel} ({_capped})")
                     break
                 dest = tree / rel
                 try:
@@ -595,6 +669,17 @@ def import_dir(path: str, name: str = "") -> Dict[str, Any]:
         if skipped:
             out["skipped"] = skipped[:40]
             out["skipped_count"] = len(skipped)
+        if _capped:
+            # A cap is a TRUNCATED copy, not a handful of odd files skipped.
+            out["truncated"] = True
+            out["note"] = (
+                "PARTIAL IMPORT — " + _capped + ", so this workspace is NOT "
+                "the whole directory: only the first " + str(count)
+                + " file(s) were copied. Do NOT conclude that something is "
+                "absent from the project because you cannot find it here; "
+                "what is missing was never copied. Open a subdirectory "
+                "instead. (Your own directory is untouched either way.)"
+            )
         if secrets:
             out["possible_secrets"] = secrets[:20]
             out["secrets_warning"] = (
@@ -775,10 +860,33 @@ def search(pattern: str, glob: str = "", regex: bool = False,
                                 for k in range(hi - lo)]
                         hits.append(row)
                         if len(hits) >= max_results:
-                            return {"ok": True, "pattern": pattern,
-                                    "files_scanned": scanned,
-                                    "count": len(hits), "truncated": True,
-                                    "hits": hits}
+                            # A CAPPED SEARCH HAS TO SAY WHAT IT MEANS.
+                            # This returned truncated:True and nothing else,
+                            # which is the flag and not the consequence. The
+                            # scan STOPS at the cap, so `files_scanned` can be
+                            # 7 of 301 and the model reads "120 matches, in
+                            # these 7 files" -- wrong on the count, and wrong
+                            # in the dangerous direction on the files, because
+                            # it then treats the 294 unscanned ones as clean.
+                            # `read` already says "INCOMPLETE READ - you have
+                            # the first N of M lines"; this is the same
+                            # sentence for the same reason.
+                            return {
+                                "ok": True, "pattern": pattern,
+                                "files_scanned": scanned,
+                                "count": len(hits), "truncated": True,
+                                "note": (
+                                    f"INCOMPLETE SEARCH - stopped at the "
+                                    f"{max_results}-match cap after scanning "
+                                    f"only {scanned} file(s). There are MORE "
+                                    f"matches, and the files not yet scanned "
+                                    f"were not searched at all - do NOT read "
+                                    f"this as the full set, and do not "
+                                    f"conclude the pattern is absent "
+                                    f"elsewhere. Narrow it: pass a `glob` "
+                                    f"(e.g. \"*.py\"), a more specific "
+                                    f"pattern, or raise max_results."),
+                                "hits": hits}
         return {"ok": True, "pattern": pattern, "files_scanned": scanned,
                 "count": len(hits), "truncated": False, "hits": hits}
     except ContainmentError as e:
@@ -1548,12 +1656,25 @@ def glob_files(pattern: str = "*", limit: int = 300) -> Dict[str, Any]:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
 
-def read_many(paths: Any, max_chars: int = 6000) -> Dict[str, Any]:
+def read_many(paths: Any, max_chars: int = 24000) -> Dict[str, Any]:
     """Read SEVERAL files in one round-trip.
 
     Orientation in an unfamiliar repo is a handful of reads that do not
     depend on each other — the module, its test, and the caller. Doing them
     one per turn spends three model round-trips to learn one thing.
+
+    THE PER-FILE BUDGET WAS 6000 CHARS, AND THAT UNDID THE POINT OF THE TOOL.
+    6000 chars is roughly 150 lines of Python. Every source file in this very
+    repo is longer than that — basilisk_core.py is 12k lines — so the common
+    case was a batch of files each cut at its first ~8%, handed over with
+    `truncated: true` and nothing else to act on. A model reading the first
+    150 lines of a 1500-line module has seen the imports and the first
+    function, which is the part least likely to contain the answer; the
+    expensive part is that it cannot tell the difference between "this file
+    does not define X" and "the definition was past the cut".
+    `read()` underneath will serve 200_000 bytes, so the budget was the
+    binding limit, not the file system. Default raised to 24000 (~600 lines)
+    and the ceiling to the 200_000 `read()` itself allows.
     """
     try:
         _require()
@@ -1576,9 +1697,9 @@ def read_many(paths: Any, max_chars: int = 6000) -> Dict[str, Any]:
         # which number actually applied. Report it when it differs.
         _asked = max_chars
         try:
-            cap = max(200, min(40000, int(max_chars or 6000)))
+            cap = max(200, min(200000, int(max_chars or 24000)))
         except Exception:
-            cap = 6000
+            cap = 24000
         out = []
         for p in paths:
             rec = read(str(p).strip(), 1, 0)
@@ -1588,11 +1709,22 @@ def read_many(paths: Any, max_chars: int = 6000) -> Dict[str, Any]:
                 # guesses its own callee's key shape returns empty strings
                 # that look exactly like empty files.
                 txt = str(rec.get("content") or "")
+                _cut = len(txt) > cap
+                _body = txt[:cap]
+                # Same contract as read(): a truncated read says so INSIDE the
+                # content, not only in a sibling field. A `truncated: true` the
+                # model has to notice separately is one it reads past, and then
+                # it treats 8% of a file as the whole file.
+                if _cut:
+                    _body += (
+                        f"\n\n… [CUT: {cap} of {len(txt)} chars shown. The rest "
+                        f"of this file was NOT read. Re-read this path with a "
+                        f"larger max_chars, or workspace_read with a line "
+                        f"range, before concluding anything is absent from it.]")
                 out.append({"path": rec.get("path", p), "ok": True,
                             "total_lines": rec.get("total_lines"),
-                            "truncated": bool(rec.get("truncated")
-                                              or len(txt) > cap),
-                            "content": txt[:cap]})
+                            "truncated": bool(rec.get("truncated") or _cut),
+                            "content": _body})
             else:
                 out.append({"path": p, "ok": False,
                             "error": rec.get("error", "unreadable")})
@@ -1603,7 +1735,7 @@ def read_many(paths: Any, max_chars: int = 6000) -> Dict[str, Any]:
             if _asked and int(_asked) != cap:
                 res["max_chars_note"] = (
                     f"max_chars={_asked} was clamped to {cap} (the useful "
-                    f"range is 200-40000); that is the limit actually applied.")
+                    f"range is 200-200000); that is the limit actually applied.")
         except Exception:
             pass
         if good < len(paths):
@@ -1696,10 +1828,26 @@ def diff(path: str = "") -> Dict[str, Any]:
                 fromfile=f"a/{rel}", tofile=f"b/{rel}", lineterm="", n=3))
             if d:
                 chunks.append("\n".join(d))
+        _full = "\n\n".join(chunks)
+        _CAP = 120_000
+        _diff = _full
+        if len(_full) > _CAP:
+            # A DIFF CUT MID-HUNK LOOKS LIKE A SMALLER CHANGE. This was a bare
+            # [:120_000], so a large change came back as a diff that simply
+            # stopped — and a model writing a commit message or deciding
+            # whether the edit is complete read what it could see as the whole
+            # change. Say where it stopped and how to get the rest.
+            _diff = (_full[:_CAP]
+                     + f"\n\n[TRUNCATED DIFF: showing the first {_CAP:,} of "
+                       f"{len(_full):,} characters. The remaining hunks are "
+                       f"NOT shown - this is not the whole change. Diff a "
+                       f"single file, or read the files directly.]")
         return {"ok": True, "changed": len(targets),
                 "modified": _STATE.modified, "created": _STATE.created,
                 "deleted": _STATE.deleted,
-                "diff": "\n\n".join(chunks)[:120_000]}
+                "diff_truncated": len(_full) > _CAP,
+                "diff_chars": len(_full),
+                "diff": _diff}
     except ContainmentError as e:
         return {"ok": False, "error": str(e)}
     except Exception as e:
@@ -2033,8 +2181,30 @@ _RX_FAILNAME = re.compile(
 _RX_UT_RAN = re.compile(r"^Ran (\d+) tests?\b", re.M)
 _RX_UT_SUMMARY = re.compile(r"^(OK|FAILED)\b(?:\s*\((.*)\))?\s*$", re.M)
 _RX_UNITTEST = re.compile(r"^(?:FAIL|ERROR):\s+(\S+)", re.M)
-_RX_SCRIPT_FAIL = re.compile(r"^\s*FAIL\s+(.+)$", re.M)
+# A SPACE between FAIL and the name, deliberately not \s or [ \t]:
+#   · \s let the gap match a newline, so a bare "FAIL" line (go prints one, then
+#     "exit status 1" on the next line) swallowed the following line as a name;
+#   · a TAB is how `go test` prints its PACKAGE-SUMMARY line, "FAIL\tpkg\t0.2s",
+#     which is not a test and whose trailing time changes every run — so it
+#     diffed as a fixed/broke pair between two identically-failing runs.
+# A plain-script failure line is "FAIL <description>" with a SINGLE space; the
+# colon forms ("FAIL:") and pytest's "FAILED" are handled above. Exactly one
+# space, via the `(?!\s)` guard, also excludes the column-aligned status header
+# jest/vitest print (" FAIL  src/x.test.js", two spaces) — a FILE, not a test —
+# which would otherwise land in the failing-NAME set beside the real specs that
+# the ✕ pattern already captures.
+_RX_SCRIPT_FAIL = re.compile(r"^ *FAIL (?!\s)(.+)$", re.M)
 _RX_GO_FAIL = re.compile(r"^---\s+FAIL:\s+(\S+)", re.M)
+# cargo (rust): `test tests::name ... FAILED`. The ` ... FAILED` suffix is
+# distinctive — it does not match the `test result: FAILED.` summary line (no
+# " ... " there) or a passing `... ok` line, so no false names.
+_RX_CARGO_FAIL = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+FAILED\s*$", re.M)
+# jest / jasmine: a failing spec is marked with ✕ (U+2715) or ✗ (U+2717), with
+# an optional "(12 ms)" timing. Only these two marks, NOT the ASCII/×
+# multiplication sign, so ordinary prose cannot trip it; the passing ✓ is left
+# alone. A reporter that prints no marks simply yields no names (fail-closed).
+_RX_JEST_FAIL = re.compile(r"^\s*[✕✗]\s+(.+?)(?:\s+\(\d+\s*m?s\))?\s*$",
+                           re.M)
 _RX_TRACE = re.compile(r"^(\w+Error|\w+Exception):\s*(.+)$", re.M)
 
 
@@ -2089,9 +2259,17 @@ def detect_test_command() -> Dict[str, Any]:
                 break
 
         if not found and script_tests:
+            # Point pytest at the directory the tests actually live in when it
+            # is a subdir (tests/ or test/), and leave it bare when they sit at
+            # the repo root. The old form —
+            #   "python3 -m pytest -q " + os.path.dirname(x) or "…"
+            # — read as (concat) or (fallback): `+` binds tighter than `or`, so
+            # the concatenation (a non-empty string even when dirname was "")
+            # was always truthy and the `or` fallback was dead code, leaving a
+            # stray trailing space on the root case. rstrip() says the intent.
+            _td = os.path.dirname(script_tests[0])
             found.append({
-                "command": "python3 -m pytest -q " + os.path.dirname(
-                    script_tests[0] or ".") or "python3 -m pytest -q",
+                "command": f"python3 -m pytest -q {_td}".rstrip(),
                 "from": f"{len(script_tests)} test file(s) with no manifest",
                 "kind": "pytest"})
 
@@ -2129,7 +2307,8 @@ def parse_test_output(raw: str, rc: int = 0) -> Dict[str, Any]:
     except Exception:
         rc = 1          # unknown exit status is NOT "it passed"
     failed_names: List[str] = []
-    for rx in (_RX_FAILNAME, _RX_UNITTEST, _RX_GO_FAIL, _RX_SCRIPT_FAIL):
+    for rx in (_RX_FAILNAME, _RX_UNITTEST, _RX_GO_FAIL, _RX_CARGO_FAIL,
+               _RX_JEST_FAIL, _RX_SCRIPT_FAIL):
         for m in rx.finditer(raw):
             nm = m.group(1).strip()
             if nm and nm not in failed_names:
@@ -2236,6 +2415,30 @@ def compare_to_baseline(raw: str, rc: int = 0) -> Dict[str, Any]:
                 "warning": ("No baseline recorded, so nothing can be "
                             "attributed. Every failure below might predate "
                             "your edits. Revert, baseline, retry.")}
+    if not p["green"] and not p["failed_names"]:
+        # UNATTRIBUTABLE FAILING RUN — the same trap as the no-baseline branch.
+        # broke/fixed are computed from failing-test NAMES alone; a runner whose
+        # failures we cannot name (cargo's "failures:" block, a custom make
+        # target, a crashed/unparseable log with rc!=0) yields no names, so the
+        # verdict would fall to "no-change"/"progress", clear the counter, and
+        # open the export gate on code that is NOT green. The `green` flag is
+        # computed correctly but the gate never consults it — so guard here.
+        # Verify nothing, keep the counter, keep the gate shut. force=True still
+        # lets the operator override.
+        _STATE.last_verdict = "unattributable"
+        _out = {"ok": True, "unattributable": True, "current": p,
+                "edits_still_unverified": _pending, "green": False,
+                "tail": p["tail"], "exceptions": p["exceptions"],
+                "warning": ("Tests are NOT green but no failing test names could "
+                            "be parsed, so nothing can be attributed to your "
+                            "edits. The export gate stays closed — read `tail`, "
+                            "fix the run so failures are named, or override with "
+                            "force=True.")}
+        if not p["parsed"] and rc != 0:
+            _out["parse_warning"] = (
+                "Could not parse the test output, so names are unavailable and "
+                "this verdict rests on the exit code alone. Read `tail`.")
+        return _out
     _STATE.edits_since_verify = 0
     before = set(_BASELINE.get("failed_names") or [])
     now = set(p["failed_names"])

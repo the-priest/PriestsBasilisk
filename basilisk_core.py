@@ -493,21 +493,22 @@ DEFAULT_SETTINGS = {
     # sent False on EVERY turn. Flip this True to let them think again (and pay
     # for it). GLM-5.3-Flash is unaffected — its reasoning has no switch.
     "deepseek_thinking": False,
-    # ── NATIVE FUNCTION-CALLING — ON by default; this is the OpenCode contract. ──
-    # The primary path, matching how OpenCode / Claude Code drive tools: the
-    # tools schema goes out in the request, the model replies with structured
-    # `tool_calls`, and structure_tool_messages makes the WHOLE conversation
-    # structured (assistant.tool_calls + role:tool) so the model never sees a
-    # mixed signal. This is the reliable, standard contract every serious
-    # OpenAI-compatible harness uses, and it is what the operator asked Basilisk
-    # to run on.
-    # The TEXT `<tool>` protocol is retained as an AUTOMATIC, per-model fallback:
-    # if a provider/model rejects the tools field (400/422), the backend records
-    # it in `_tools_rejected` and every later turn for that model drops to the
-    # text tag protocol coherently (no schema, no structured history) — so a
-    # tools-incapable model still works, without the operator touching anything.
-    # Flip this False to force the text protocol for every model.
-    "native_tool_calls": True,
+    # ── NATIVE FUNCTION-CALLING — OFF by default; the TEXT protocol is what
+    #    actually works on this stack. ──
+    # The full OpenCode-style implementation is here and correct (schema out,
+    # structured `tool_calls` in, structure_tool_messages makes the whole
+    # conversation structured so there is no mixed signal). It was tried ON by
+    # default and it REGRESSED on the live SiliconFlow · DeepSeek-V4.1-Flash
+    # setup the operator runs: the model emitted malformed/empty call wrappers
+    # and then went silent — so a voice message would transcribe fine and then
+    # get no reply, and every task looked dead. WORSE than the text protocol,
+    # which drove tool calls reliably. So the reliable path is the default: the
+    # model writes a text tool tag, the canonicaliser parses every dialect, and
+    # results go back as tool_result text. Flip this ON in Settings to use the
+    # structured path (complete and safe — the text protocol stays as the
+    # automatic fallback); it is left wired, not removed, so it can be turned on
+    # per-account once a provider's structured calling is verified to hold.
+    "native_tool_calls": False,
     # No cross-model heavy escalation by default: the catalogue is now three
     # Flash-class models and V4.1-Flash IS the best of them, so a "heavier
     # sibling" to escalate to no longer exists. A heavy turn just gets the
@@ -534,6 +535,14 @@ DEFAULT_SETTINGS = {
     "watcher_interval_minutes": 60,
 
     # UI
+    # Colour theme. The stylesheet is authored once in the ember palette and
+    # recoloured at load time (see THEMES in basilisk.py), so a theme can never
+    # miss a rule. One of: ember, violet, midnight, abyss, rose, venom, brass,
+    # slate. An unknown value falls back to the default rather than failing.
+    "theme": "violet",
+    # Per-model price override, {"<model id>": [in_usd, out_usd]} per
+    # MILLION tokens. Beats the MODELS catalogue; see model_price().
+    "model_prices": {},
     "ui_scale": 0,  # 0 = auto-detect; manual values 0.3 to 3.0
     "backdrop_brightness": 50,  # 0 = darkest, 100 = brightest, 50 = default
     "show_token_count": False,
@@ -635,11 +644,16 @@ DEFAULT_SETTINGS = {
     "voice_autosend":   True,           # auto-send after a voice message transcribes
     "stt_model":        "whisper-large-v3-turbo",
     "stt_language":     "",             # ISO-639-1 hint (blank = auto-detect)
-    # Which cloud transcribes voice input.  "auto" = use your active chat
+    # Which engine transcribes voice input.  "auto" = use your active chat
     # provider if it supports speech (SiliconFlow→SenseVoiceSmall,
-    # Groq→Whisper), else fall back to whichever key you have set.
-    "stt_provider":     "auto",         # auto | siliconflow | groq
+    # Groq→Whisper), else fall back to whichever key you have set.  "local"
+    # runs whisper.cpp on this machine with no key and no network — the option
+    # that works when the configured provider carries no ASR model at all
+    # (SiliconFlow's international API answers the transcription endpoint with
+    # "Model disabled" and lists no speech-to-text model).
+    "stt_provider":     "auto",         # auto | siliconflow | groq | local
     "stt_model_siliconflow": "",         # blank = FunAudioLLM/SenseVoiceSmall
+    "stt_model_local":  "",              # ggml .bin path (blank = auto-find)
 
     # ── Chat history / retention ──
     # Ephemeral by default: start fresh each launch, roll off stale chats,
@@ -668,12 +682,24 @@ DEFAULT_SETTINGS = {
                                         # inline every turn — maximum context, far
                                         # more tokens. Autonomous mode always stays
                                         # lean regardless of this.
-    "max_tool_steps":          150,     # tool round-trips allowed per turn
-                                        # before Basilisk finalizes. Resets every
-                                        # turn (send another message to continue).
-                                        # Raise for very long autonomous runs; a
-                                        # cap still guards against a runaway loop
-                                        # billing you for hundreds of calls.
+    "max_tool_steps":          0,       # tool round-trips allowed per turn
+                                        # before Basilisk finalizes.
+                                        # 0 = UNCAPPED (the default): the turn
+                                        # runs until the model stops calling
+                                        # tools or you press Stop. Set a
+                                        # positive number to cap it; it resets
+                                        # every turn (send another message to
+                                        # continue).
+                                        # THIS KEY USED TO DO NOTHING. It
+                                        # defaulted to 150 and the host then
+                                        # overrode it with 0 whenever
+                                        # approval_mode was "none" -- which is
+                                        # ALWAYS, because _migrate_settings
+                                        # pops approval_mode a few lines below.
+                                        # So an operator who set 20 here got no
+                                        # cap, and the 150 in this file was
+                                        # fiction. Same dead-condition shape as
+                                        # the adaptive-effort heavy rung.
     "headroom_min_chars":      1200,    # don't compress a block under this size
     "headroom_keep_recent":    2,       # leave the last N tool results full
     "headroom_target_ratio":   0.35,    # fallback engine: keep ~this fraction
@@ -706,7 +732,14 @@ DEFAULT_SETTINGS = {
     # cannot end while any are open and must end once none are. See
     # basilisk_ext/tasks.py for why this replaces reading the reply.
     "plan_enabled":            True,
-    "plan_min_steps":          3,        # jobs smaller than this need no plan
+    # ("plan_min_steps": 3 used to sit here, commented "jobs smaller than this
+    # need no plan". NOTHING read it -- not the host, not tasks.py, not the
+    # persona -- so it promised a behaviour the app does not have. Removed
+    # rather than wired: the gate holds a turn open while the model's OWN plan
+    # has open items, and a 2-item plan with 1 item done is exactly the case
+    # that should be held, so a minimum would have weakened a gate that works.
+    # A knob that does nothing is worse than no knob; see
+    # tests/test_deadconditions.py for the same disease in max_tool_steps.)
     "plan_push_max":           6,        # how often the host may push per request
 }
 
@@ -949,6 +982,18 @@ def _coerce_settings_types(merged: Dict[str, Any]) -> None:
               "hard_engagement_model", "vision_model"):
         if k in DEFAULT_SETTINGS and not isinstance(merged.get(k), str):
             merged[k] = DEFAULT_SETTINGS[k]
+    # The browser must stay on Camoufox unless the operator deliberately
+    # picked another engine.  A blank / garbled / non-string value (a hand
+    # edit, a partial write, a bad round-trip) resolves back to the shipped
+    # default instead of silently demoting web_read to plain Firefox, Chromium,
+    # or a bare HTTP fetch.  An explicit valid choice — including "http"/"off"
+    # to disable the browser — is still honoured.
+    _beng = merged.get("browser_engine")
+    if (not isinstance(_beng, str)
+            or _beng.strip().lower() not in (
+                "camoufox", "camoufox-bin", "firefox", "chromium",
+                "http", "urllib", "off", "none")):
+        merged["browser_engine"] = "camoufox"
     # Every provider's key and model slot: a non-string here is sent as the
     # model id or pasted into an Authorization header.
     for _p in PROVIDERS:
@@ -1013,6 +1058,13 @@ def _migrate_settings(merged: Dict[str, Any], raw: Dict[str, Any]) -> None:
     merged.pop("approval_mode", None)
     merged.pop("autonomous_mode", None)
     merged.pop("confirm_all_commands", None)
+    # max_tool_steps now MEANS something (see DEFAULT_SETTINGS above: 0 is
+    # uncapped). A stored 150 is the old no-op default that every install
+    # carries, not a cap anyone chose -- honouring it literally would newly
+    # cut long autonomous runs off at 150 steps. A value the operator actually
+    # picked is kept exactly as it is.
+    if raw.get("max_tool_steps") == 150:
+        merged["max_tool_steps"] = 0
 
     # Tool loading: grouped_tools (on = lean) became max_mode (on = full catalog).
     if "max_mode" not in raw and "grouped_tools" in raw:
@@ -1020,7 +1072,13 @@ def _migrate_settings(merged: Dict[str, Any], raw: Dict[str, Any]) -> None:
     merged.pop("grouped_tools", None)
     # Drop retired keys so the file stays clean.
     merged.pop("num_ctx", None)
-    merged.pop("theme", None)
+    # `theme` IS NOT RETIRED ANY MORE and must not be dropped here. It was a
+    # dead key from an older build until the theme picker brought it back as a
+    # live setting, and this line kept silently deleting it on every load: the
+    # operator picked a theme, it saved, and the next start came up on the
+    # default with nothing to explain why. A migration that drops a key has to
+    # be re-checked whenever that key is revived, which is exactly the kind of
+    # thing a reintroduced name gets wrong.
 
 
 def save_settings(settings: Dict[str, Any]) -> None:
@@ -1665,6 +1723,9 @@ class OpenAICompatBackend:
         # losing one model's rejection memo and costing a wasted round-trip.
         # set.add is atomic under the GIL, so no lock is needed once it exists.
         self._extras_rejected: set = set()
+        # Providers that 400 on stream_options.include_usage. Same
+        # pattern as _extras_rejected: ask once, remember a no.
+        self._usage_rejected: set = set()
         # Models that have 400'd on the native `tools` field — degrade them to
         # the text `<tool>` protocol for the rest of the session, same memo
         # pattern as _extras_rejected.
@@ -1788,7 +1849,17 @@ class OpenAICompatBackend:
             "top_p": _topp,
             "max_tokens": opts.get("max_tokens", 2048),
             "stream": True,
+            # ── ASK FOR THE BILL ──
+            # OpenAI-compatible providers only report token usage on a stream
+            # when this is set; without it the session cost can only ever be
+            # estimated from character counts, which is wrong by enough to be
+            # worse than useless. It is a standard field, and a provider that
+            # does not know it is covered by the strip-and-retry below.
         }
+        # Asked for separately from the fields above so the strip-and-retry
+        # below can drop THIS without dropping tools or the thinking toggle.
+        if model not in getattr(self, "_usage_rejected", ()):
+            body_base["stream_options"] = {"include_usage": True}
         # ── NATIVE TOOLS ──
         # A proper OpenAI `tools` schema, so the model replies with structured
         # tool_calls (the flow the V4/V4.1 family is trained for). Standard
@@ -1860,6 +1931,7 @@ class OpenAICompatBackend:
                     url, data=data, headers=self._headers())
                 parts: List[str] = []
                 _finish_reason = ""
+                _usage = None      # None = provider reported nothing
                 _wall_cut = False
                 # Accumulator for STRUCTURED tool calls (the OpenAI-style
                 # delta.tool_calls channel). DeepSeek's own harness consumes
@@ -1911,6 +1983,20 @@ class OpenAICompatBackend:
                             obj = json.loads(chunk)
                         except Exception:
                             continue
+                        # ── THE USAGE CHUNK HAS NO CHOICES ──
+                        # Providers send the token counts in a FINAL chunk
+                        # whose `choices` is an empty list, so this has to be
+                        # read before the skip below — which is exactly where
+                        # it used to be thrown away.
+                        _u = obj.get("usage")
+                        if isinstance(_u, dict):
+                            _usage = {
+                                "in": int(_u.get("prompt_tokens") or 0),
+                                "out": int(_u.get("completion_tokens") or 0),
+                                "cached_in": int(
+                                    (_u.get("prompt_tokens_details") or {})
+                                    .get("cached_tokens") or 0),
+                            }
                         choices = obj.get("choices") or []
                         if not choices:
                             continue
@@ -1986,6 +2072,10 @@ class OpenAICompatBackend:
                     "text": "".join(parts),
                     "backend": self.name,
                     "model": attempt_model,
+                    # Real counts from the provider, or None when it declined
+                    # to report them. None means "unknown" and must NOT be
+                    # shown as zero spend.
+                    "usage": _usage,
                     "cancelled": False,
                     "finish_reason": _finish_reason or ("time" if _wall_cut
                                                         else ""),
@@ -2093,6 +2183,23 @@ class OpenAICompatBackend:
                 # check must precede the stale-id recovery below, or a
                 # rejected thinking toggle sends us hunting for a replacement
                 # model that was never broken.
+                # A provider that does not know stream_options must not cost
+                # the operator the whole turn. Checked BEFORE the extras strip,
+                # because this is the field most recently added and so the
+                # likeliest cause of a fresh 400; the cost of guessing wrong is
+                # one retry that then strips the extras anyway.
+                if (e.code == 400
+                        and "stream_options" in body_base
+                        and attempt_model not in self._usage_rejected
+                        and ("stream_option" in (detail or "").lower()
+                             or "include_usage" in (detail or "").lower())):
+                    self._usage_rejected.add(attempt_model)
+                    log(f"{self.name} {attempt_model} rejected "
+                        f"stream_options.include_usage -> retrying without it; "
+                        f"this chat's cost readout will be incomplete")
+                    idx -= 1            # retry this same model
+                    continue
+
                 if e.code == 400 and sent_extras:
                     self._extras_rejected.add(attempt_model)
                     log(f"{self.name} {attempt_model} rejected "
@@ -2430,7 +2537,7 @@ class BackendRouter:
         # decision would leave behind).
         _send_native = bool(
             tools and not single_model
-            and self.settings.get("native_tool_calls", True)
+            and self.settings.get("native_tool_calls", False)
             and backend is not None
             and model not in getattr(backend, "_tools_rejected", ()))
         if _send_native:
@@ -2857,6 +2964,166 @@ def _as_int(v: Any, default: int) -> int:
         return int(f)
     except (OverflowError, ValueError):
         return default
+
+
+def _clip(s, n: int) -> str:
+    """Cut a string for display, and SAY that it was cut.
+
+    Error strings handed back to the model were sliced with a bare `[:n]`, so a
+    truncated message was indistinguishable from a message that simply ended.
+    The model then reasons about half a sentence — and an error is exactly the
+    text it most needs whole. See the matching helper in basilisk.py, written
+    after a live session showed `(SSRF floor - no approva` in the terminal.
+    """
+    s = "" if s is None else str(s)
+    return s if len(s) <= n else s[:max(0, n - 1)] + "\u2026"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# WHAT THIS CHAT HAS COST
+# ══════════════════════════════════════════════════════════════════════
+# Token counts come from the provider's own usage chunk (see stream_chat) —
+# never estimated from character counts, because an estimate that is 30% out
+# is worse than no number at all: it reads as authoritative and is not.
+#
+# Prices are per MILLION tokens and resolve in this order:
+#   1. the `model_prices` setting — {"<model id>": [in, out]}. The operator's
+#      own figure always wins, because the catalogue below is maintained by
+#      hand and a provider can reprice overnight.
+#   2. the MODELS catalogue (ModelInfo.in_usd / out_usd).
+#   3. DEFAULT_PRICE, for a model neither knows about.
+# A cached input token is billed at cached_in_usd where the catalogue has it,
+# which on this provider is roughly a fifth of the uncached rate, so ignoring
+# it overstates a long session badly.
+DEFAULT_PRICE = (0.15, 0.60)      # $/M in, $/M out
+
+
+def model_price(model_id: str, settings: Optional[Dict[str, Any]] = None):
+    """(in_usd, out_usd, cached_in_usd) per MILLION tokens for `model_id`."""
+    mid = (model_id or "").strip()
+    try:
+        over = (settings or {}).get("model_prices") or {}
+        row = over.get(mid)
+        if isinstance(row, (list, tuple)) and len(row) >= 2:
+            return (float(row[0]), float(row[1]),
+                    float(row[2]) if len(row) > 2 else 0.0)
+    except Exception:
+        pass
+    # SILICONFLOW_CATALOGUE, not "MODELS" — an earlier draft of this function
+    # guessed the name, raised NameError on every call, and the broad `except`
+    # below turned that into a silent $0. A cost readout that fails to zero is
+    # worse than one that fails loudly, so the lookup is OUTSIDE any try.
+    for m in SILICONFLOW_CATALOGUE:
+        if m.id == mid:
+            return (m.in_usd, m.out_usd, m.cached_in_usd)
+    return (DEFAULT_PRICE[0], DEFAULT_PRICE[1], 0.0)
+
+
+def usage_cost(usage: Optional[Dict[str, Any]], model_id: str,
+               settings: Optional[Dict[str, Any]] = None) -> float:
+    """USD for one turn's usage dict, or 0.0 when nothing was reported."""
+    if not isinstance(usage, dict):
+        return 0.0
+    p_in, p_out, p_cached = model_price(model_id, settings)
+    try:
+        n_in = max(0, int(usage.get("in") or 0))
+        n_out = max(0, int(usage.get("out") or 0))
+        n_cached = max(0, min(n_in, int(usage.get("cached_in") or 0)))
+    except (TypeError, ValueError):
+        return 0.0          # a non-numeric count is "unknown", not "free"
+    fresh_in = n_in - n_cached
+    return ((fresh_in * p_in)
+            + (n_cached * (p_cached or p_in))
+            + (n_out * p_out)) / 1_000_000.0
+
+
+def fmt_cost(usd: float) -> str:
+    """A money string that never reads as free when it is not.
+
+    Sub-cent spend is the normal case for one turn, and '$0.00' is a lie the
+    operator would reasonably act on, so small amounts keep enough digits to
+    be true."""
+    try:
+        usd = float(usd)
+    except Exception:
+        return "$0"
+    if usd <= 0:
+        return "$0"
+    if usd < 0.01:
+        return f"${usd:.4f}".rstrip("0").rstrip(".")
+    if usd < 1:
+        return f"${usd:.3f}".rstrip("0").rstrip(".")
+    return f"${usd:,.2f}"
+
+
+# ── THE SPEND LEDGER ─────────────────────────────────────────────────
+# The chip beside the composer answers "what has THIS chat cost". The totals
+# lived in a dict on the window, under a docstring that said "per CHAT, not per
+# process" -- and they were per process exactly: close the app and every chat
+# read zero again, including the one you had been running all afternoon. A cost
+# readout that resets is not a cost readout.
+#
+# A tiny JSON sidecar rather than a column on the chat table: the numbers are
+# derived, four per chat, and losing the file costs nothing but the history of
+# a number. Bounded so a long-lived install cannot grow it without limit.
+SPEND_LEDGER_JSON = DATA_DIR / "spend.json"
+SPEND_LEDGER_MAX = 500
+
+
+def load_spend_ledger() -> Dict[str, Any]:
+    """{chat_id (str): [tokens_in, tokens_out, usd, unmetered_turns]}.
+
+    Never raises and never returns anything but a dict: a corrupt or
+    half-written file costs the cost history, not the app."""
+    try:
+        if not SPEND_LEDGER_JSON.exists():
+            return {}
+        with open(SPEND_LEDGER_JSON, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        out: Dict[str, Any] = {}
+        for k, v in data.items():
+            if not isinstance(v, (list, tuple)) or len(v) < 4:
+                continue
+            try:
+                out[str(k)] = [int(v[0]), int(v[1]), float(v[2]), int(v[3])]
+            except (TypeError, ValueError):
+                continue
+        return out
+    except Exception:
+        return {}
+
+
+def save_spend_ledger(rows: Dict[str, Any]) -> None:
+    """Atomic write of the spend sidecar, newest SPEND_LEDGER_MAX chats kept.
+
+    Atomic for the same reason settings.json is: this is written on every
+    metered turn, so a crash mid-write is not a rare case."""
+    try:
+        items = [(str(k), list(v)) for k, v in (rows or {}).items()
+                 if isinstance(v, (list, tuple)) and len(v) >= 4]
+        if len(items) > SPEND_LEDGER_MAX:
+            items = items[-SPEND_LEDGER_MAX:]
+        tmp = SPEND_LEDGER_JSON.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(dict(items), f)
+        os.replace(tmp, SPEND_LEDGER_JSON)
+    except Exception as e:
+        log(f"spend ledger save failed: {e}")
+
+
+def fmt_tokens(n: int) -> str:
+    """Compact token count: 940, 12.3k, 1.21M."""
+    try:
+        n = int(n)
+    except Exception:
+        return "0"
+    if n < 1000:
+        return str(n)
+    if n < 1_000_000:
+        return f"{n / 1000:.1f}k".replace(".0k", "k")
+    return f"{n / 1_000_000:.2f}M"
 
 
 def _read(path: str, max_bytes: int = 100_000) -> Optional[str]:
@@ -3629,7 +3896,23 @@ from basilisk_safety import (              # noqa: E402
     is_catastrophic_command,
     command_tampers_self,
 )
-from basilisk_scope import enforce as _scope_enforce   # noqa: E402
+# Recognises DECODE-then-execute (`… | base64 -d | sh`) ONLY to choose a better
+# refusal message in gate_command — it decides nothing. The verdict is and
+# stays is_catastrophic_command's, so a false match here costs a more helpful
+# error string and nothing else.
+#
+# This replaced a _PIPE_TO_SHELL_RE that had become unreachable: it matched a
+# bare `curl … | sh`, which the floor stopped refusing, so the branch it
+# guarded could never run. The decoders listed match _DECODERS in
+# basilisk_safety, which is what actually produces the refusal.
+_DECODE_EXEC_RE = re.compile(
+    r"\b(?:base64|base32|xxd|uudecode|openssl)\b[^\n|]*\|[^\n|]*"
+    r"\b(?:ba|z|k|a|da)?sh\b",
+    re.IGNORECASE)
+# basilisk_scope is intentionally NOT imported for enforcement any more — the
+# scope refusal was removed from gate_command (see the note there). The module
+# still exists and is still used by the scope_set / scope_show / scope_check
+# tools, which record the engagement scope for the evidence trail.
 
 
 # Same matcher, but capturing the leading boundary so we can inject an
@@ -4012,24 +4295,33 @@ def _timeout_note(command: str, timeout: int) -> str:
 def gate_command(command: str) -> Optional[Dict[str, Any]]:
     """THE floor. Returns a refusal dict, or None when the command may run.
 
+    What it enforces, and ONLY this:
+      1. the destructive floor   (is_catastrophic_command)
+      2. the self-tamper guard   (command_tampers_self)
+
+    The engagement scope gate used to run here as well and no longer does — it
+    was removed at the operator's instruction; see the note at the end of this
+    function. Scope is still recorded for the evidence trail, but nothing here
+    refuses a command for being out of scope.
+
     ── WHY THIS IS A FUNCTION AND NOT A BLOCK INSIDE tool_run_command ──
-    The destructive floor and the scope gate are documented as being enforced
-    "at the execution PRIMITIVE, with no override, not just the GUI".  That was
-    true of ONE primitive.  `tool_launch_app` is a second one — it takes a
-    model-supplied program and argument string, builds an argv, and Popens it
-    detached — and it called neither gate.  So while
+    The destructive floor is documented as being enforced "at the execution
+    PRIMITIVE, with no override, not just the GUI".  That was true of ONE
+    primitive.  `tool_launch_app` is a second one — it takes a model-supplied
+program and argument string, builds an argv, and Popens it detached — and it
+    called neither gate.  So while
 
         run("rm -rf /")                     was refused by the floor,
         launch_app("rm", "-rf /")           spawned it, as root, ungated,
-
-    and `launch_app("nmap", "<out-of-scope-host>")` walked straight past the
-    authorisation boundary that exists precisely to stop that.  Both gates were
-    correct; only one of the two doors had them fitted.
 
     An inlined block can only ever protect the function it is inlined in, so
     the rule now lives in one place and every primitive calls it.  Anything
     added later that spawns a process from model input must call this too —
     tests/test_gates.py asserts the set of callers.
+
+    NOTE: the scope authorisation gate that also lived here was removed at the
+    operator's request (see the SCOPE GATE note below). This function now
+    enforces the destructive floor and the self-tamper guard only.
     """
     # ── A NON-STRING COMMAND IS A REFUSAL, NOT AN EXCEPTION ──────────
     # Every rule below reasons about TEXT. Handed an int, a list or a dict —
@@ -4047,11 +4339,34 @@ def gate_command(command: str) -> Optional[Dict[str, Any]]:
                           f"the command line as text."),
                 "command": ""}
     if is_catastrophic_command(command):
+        # ── A REFUSAL THAT NAMES THE WAY THROUGH ─────────────────────────
+        # This used to carry a second, special message for `… | sh`, back when
+        # the floor refused it. It no longer does (see
+        # _pipe_chain_is_catastrophic), which made that branch UNREACHABLE: a
+        # command can no longer be both catastrophic and a bare pipe-into-a-
+        # shell, so the regex guarding it matched only commands that were
+        # never refused. Dead code in a safety path is worse than useless —
+        # it reads as a protection that is in force.
+        #
+        # What DOES still reach here with a pipe in it is decode-then-execute
+        # (`… | base64 -d | sh`), so that is the case worth naming. Its advice
+        # is different from the old three-step one: the problem is not that the
+        # script is unread, it is that the payload is ENCODED, and the fix is
+        # to decode it to a file and look at it.
+        _msg = ("REFUSED - catastrophic command (would irreversibly "
+                "destroy the system or its data). Hard safety floor, "
+                "no override; Basilisk will not run this.")
+        if _DECODE_EXEC_RE.search(command or ""):
+            _msg = (
+                "REFUSED - this decodes a payload and pipes it straight into a "
+                "shell, so what would execute cannot be read first. Hard safety "
+                "floor, no override. Decode it to a FILE instead and look at "
+                "it: `… | base64 -d > /tmp/x.sh`, read_file it, then run it if "
+                "it is what you expected. Note that a plain `curl <url> | sh` "
+                "is NOT refused - only the encoded form is, because encoding "
+                "the payload has no purpose except to hide it.")
         return {"ok": False, "refused": True, "catastrophic": True,
-                "error": ("REFUSED - catastrophic command (would irreversibly "
-                          "destroy the system or its data). Hard safety floor, "
-                          "no override; Basilisk will not run this."),
-                "command": command}
+                "error": _msg, "command": command}
     if command_tampers_self(command):
         return {"ok": False, "refused": True, "self_tamper": True,
                 "error": ("REFUSED - this would write to Basilisk's own safety "
@@ -4060,34 +4375,17 @@ def gate_command(command: str) -> Optional[Dict[str, Any]]:
                           "guardrail); raw shell writes to it are blocked."),
                 "command": command}
 
-    # ── AUTHORISATION BOUNDARY ───────────────────────────────────────────
-    # Scope used to be advice in the persona prompt plus one enforcing tool
-    # (sqlmap_plan). Everything else — nmap, nuclei, ffuf, hydra, curl — reached
-    # the execution path with nothing checking WHO it was aimed at. Under
-    # UNLEASH that is a prompt-level control on an autonomous loop, which is not
-    # a control. Enforce it at the primitive, like the destructive floor: the
-    # model cannot route around it, because this IS the execution path.
+# ── SCOPE GATE: REMOVED BY OPERATOR ──────────────────────────────────
+    # This is where the AUTHORISATION BOUNDARY used to live: every active
+    # command (nmap, nuclei, ffuf, hydra, curl, sqlmap, …) had its targets
+    # extracted and refused unless they resolved into the recorded engagement
+    # scope, failing closed when no scope was set. The operator runs UNLEASHED
+    # on his own box and asked for it gone: it was refusing legitimate tool
+    # calls and crippling the engagement. Scope is STILL RECORDED (scope_set /
+    # scope_show) for the evidence trail, but it no longer blocks execution.
     #
-    # Passive/local commands are not inspected at all, so ordinary work is
-    # unaffected. Active commands must resolve every target into the recorded
-    # scope. Fails closed. The remedy is scope_set, not an override — if you're
-    # authorised, record the authorisation.
-    try:
-        _verdict = _scope_enforce(command, engagement=_current_engagement())
-    except Exception as _e:   # a broken gate must not silently open
-        return {"ok": False, "refused": True, "out_of_scope": True,
-                "error": (f"REFUSED - the authorisation boundary could not be "
-                          f"evaluated ({type(_e).__name__}); refusing to run an "
-                          f"active command it could not check."),
-                "command": command}
-    if not _verdict.get("allowed", False):
-        return {"ok": False, "refused": True, "out_of_scope": True,
-                "scope_failure": _verdict.get("failure"),
-                "scope": _verdict,
-                "error": ("REFUSED - outside the authorised engagement scope. "
-                          + str(_verdict.get("reason", ""))
-                          + " " + str(_verdict.get("hint", ""))).strip(),
-                "command": command}
+    # The destructive-command floor and the self-tamper guard above are
+    # UNTOUCHED — this removes the scope refusal only, not the safety floor.
     return None
 
 
@@ -4115,8 +4413,33 @@ def tool_run_command(command: str, timeout: int = 30,
         # rule or a still-valid cached timestamp? Then the command's own
         # sudo/doas just works; skip the password dance entirely. Common on
         # single-user Arch/CachyOS boxes (%wheel ALL=(ALL) NOPASSWD: ALL).
-        if _sudo_ready():
-            pass  # fall through to the plain run below
+        # A PASSWORD IN HAND BEATS A HOPEFUL `sudo -n true`.
+        #
+        # This used to read `if _sudo_ready(): pass`, taking the plain-run path
+        # whenever sudo looked passwordless — and _sudo_ready() asks `sudo -n
+        # true`, which proves you can run TRUE without a password, not that you
+        # can run THIS command without one. A command-scoped rule is ordinary:
+        #
+        #     %wheel ALL=(ALL) NOPASSWD: /usr/bin/pacman
+        #
+        # makes `sudo -n true` succeed and `sudo nmap` demand a password. We
+        # then ran the command plainly, on a worker thread with no controlling
+        # terminal, and sudo died with:
+        #
+        #     sudo: a terminal is required to read the password; either use
+        #     the -S option ... sudo: a password is required
+        #
+        # while the operator's password was sitting in hand, already collected
+        # and cached for this chat. The same thing happens when the timestamp
+        # expires in the gap between the check and the run.
+        #
+        # So: if we HAVE a password, always take the authenticating path. It
+        # works whether or not a timestamp is valid (sudo -S simply does not
+        # need to prompt when it is), so nothing is lost by preferring it, and
+        # the no-tty failure becomes unreachable. _sudo_ready() still decides
+        # the case it was written for — no password available at all.
+        if _sudo_ready() and sudo_password is None:
+            pass  # genuinely passwordless; the command's own sudo just works
         elif pe["tool"] is None:
             return {"ok": False, "command": command, "needs_sudo": True,
                     "error": ("no privilege-escalation tool on PATH (looked for "
@@ -4208,6 +4531,16 @@ def tool_run_command(command: str, timeout: int = 30,
             # actually runs, so leaving it out would have fixed nothing.
             _so, _so_n = _clean_capture(r.get("stdout") or "")
             _se, _se_n = _clean_capture(r.get("stderr") or "")
+            # Redact secret-shaped tokens HERE, before anything downstream
+            # reads this dict — the model, the chat history and the evidence
+            # ledger all consume it.  The fallback path (_format_run_result)
+            # has always redacted; the supervised path is the one that ACTUALLY
+            # runs, and it only did the binary scrub.  So `cat settings.json`
+            # or `env` copied the live API key verbatim into the evidence
+            # artifacts (and to the model).  This is the hole that leaked the
+            # operator's SiliconFlow key.
+            _so = redact_secrets(_so)
+            _se = redact_secrets(_se)
             out = {
                 "ok": bool(r.get("ok")),
                 "command": command,
@@ -4223,6 +4556,12 @@ def tool_run_command(command: str, timeout: int = 30,
                     f"{_so_n + _se_n} control/binary byte(s) in this command's "
                     f"output were replaced with U+FFFD — it wrote raw binary to "
                     f"the terminal. Redirect it to a file if you need the bytes.")
+            # Carry the executor's OWN reason through when it gave one ("the
+            # command could not be started: …"). The old code never copied it,
+            # so the specific cause was dropped and the guard below replaced it
+            # with a generic line.
+            if r.get("error"):
+                out["error"] = redact_secrets(r["error"])
             # A result with NO output, NO rc and NO error is the shape the
             # operator kept seeing reported as "error: None" — a turn that
             # tells him nothing at all. If the executor came back that empty,
@@ -4231,12 +4570,13 @@ def tool_run_command(command: str, timeout: int = 30,
             if (out["rc"] is None and not out["stdout"] and not out["stderr"]
                     and not r.get("partial")):
                 out["ok"] = False
-                out["error"] = (
-                    "the command produced no output and no exit status — the "
-                    "executor returned nothing. It may have been killed, or it "
-                    "wrote only to a terminal device. Re-run it redirecting "
-                    "both streams to files (`cmd >/tmp/o 2>/tmp/e; echo rc=$?`) "
-                    "and read those.")
+                if not out.get("error"):
+                    out["error"] = (
+                        "the command produced no output and no exit status — the "
+                        "executor returned nothing. It may have been killed, or it "
+                        "wrote only to a terminal device. Re-run it redirecting "
+                        "both streams to files (`cmd >/tmp/o 2>/tmp/e; echo rc=$?`) "
+                        "and read those.")
             if r.get("partial"):
                 # NOT ok, but the output is still here — that is the whole
                 # point. Never report a stall as an empty failure.
@@ -4246,6 +4586,16 @@ def tool_run_command(command: str, timeout: int = 30,
                 out["unblocked"] = r.get("unblocked")
                 out["diagnosis"] = r.get("diagnosis")
                 out["elapsed_s"] = r.get("elapsed_s")
+            # `ok` is rc == 0, so ANY non-zero exit lands here with no `error`
+            # key at all. Consumers that report "why did it fail" read `error`,
+            # and a missing key stringifies to "None" — "error: None" with the
+            # rc and stderr discarded. Name the exit; the rc and full stderr
+            # still travel alongside.
+            if not out["ok"] and not out.get("error") and not out.get("partial"):
+                out["error"] = (
+                    f"command exited {out.get('rc')}"
+                    if out.get("rc") is not None
+                    else "the command did not complete")
             low = (out["stderr"] or "").lower()
             if needs_sudo and out["rc"] not in (0, None) and (
                     "a terminal is required" in low
@@ -4485,8 +4835,18 @@ def tool_service_status(name: Optional[str] = None) -> Dict[str, Any]:
         rc, out, _ = _ro(["systemctl", "status", "--no-pager", "-n", "0",
                           name], timeout=8)
         active = "active (running)" in out or "active (exited)" in out
+        # `raw` was a bare out[:4000]. systemctl status puts the recent log
+        # lines LAST, which is where the reason a unit is failing lives, so a
+        # silent head-cut drops exactly the part being looked for.
+        _raw = out or ""
+        if len(_raw) > 4000:
+            _raw = (_raw[:4000]
+                    + f"\n[TRUNCATED: {len(out) - 4000} more characters of "
+                      f"systemctl output not shown - run "
+                      f"`systemctl status {name}` for the rest]")
         return {"ok": True, "service": name, "active": active,
-                "raw": out[:4000]}
+                "raw_truncated": len(out or "") > 4000,
+                "raw": _raw}
     else:
         rc, out, _ = _ro(["systemctl", "list-units", "--type=service",
                           "--state=running", "--no-pager", "--plain",
@@ -5849,7 +6209,7 @@ def tool_list_windows() -> Dict[str, Any]:
             return {"ok": True, "session": sess, "helper": "kdotool",
                     "windows": wins}
         return {"ok": False, "session": sess,
-                "error": f"kdotool returned nothing ({(err or '').strip()[:160]})"}
+                "error": f"kdotool returned nothing ({_clip((err or '').strip(), 160)})"}
     if helper == "wlrctl":
         rc, out, _ = _ro(["wlrctl", "window", "list"], timeout=5)
         wins = [{"title": ln.strip()} for ln in out.splitlines() if ln.strip()]
@@ -6401,14 +6761,35 @@ def _shield_web(text: str, source: str = "") -> str:
 
 
 # ═════════════════════════════════════════════════════════════════════
-# HTTP GET HELPER — retained ONLY for the inline image search/fetch.
+# HTTP GET HELPER — for the inline image search/fetch.
 #
-# The web-reading tools were REMOVED (web_search, web_read, web_verify, plus
-# the OSINT, social-media, GitHub and CVE readers, and the reach/Exa sidecar).
-# They pulled attacker-controllable page/post/repo text straight into the
-# model's reasoning context — the classic indirect-prompt-injection vector, and
-# the whole reason a compromised target could try to redirect Basilisk.  What
-# survives below is the low-level GET that image_search uses to reach the
+# WHAT THIS BLOCK USED TO SAY, AND WHY IT WAS WRONG: "The web-reading tools were
+# REMOVED (web_search, web_read, web_verify, plus the OSINT, social-media,
+# GitHub and CVE readers, and the reach/Exa sidecar)." They were removed once,
+# for the reason given below, and then they came BACK — tool_web_read,
+# tool_web_search and tool_web_research are defined a few hundred lines above
+# this comment and are wired into both dispatch paths. Reading that paragraph
+# while actually holding web_read in your hand is how you end up looking for a
+# bug in the wrong file.
+#
+# The reason they were pulled is still the live risk and still governs how they
+# work: a page pulls attacker-controllable text straight into the model's
+# reasoning context (indirect prompt injection). What changed is that the risk
+# is now ANSWERED rather than avoided — every byte of fetched page text goes
+# through _shield_web (basilisk_ext.webshield) into a marked untrusted envelope
+# before it reaches the context, and _web_read_gated holds any non-trusted host
+# outside the autonomous loop while UNLEASHED. The SSRF floor inside
+# tool_web_read refuses internal/private/metadata addresses in every mode and
+# cannot be approved past.
+#
+# Two sidecars from that era are still in the tree and still NOT wired:
+# basilisk_ext/reach.py (Exa semantic search, GitHub search/read) and
+# basilisk_ext/verify.py (multi-source credibility scoring). Nothing imports
+# either one; web_research covers the cross-checking job. They are dead weight,
+# not hidden features — do not assume a `web_search_smart` or `web_verify` tool
+# exists because a module defines one.
+#
+# What survives below is the low-level GET that image_search uses to reach the
 # Openverse / Wikimedia / DuckDuckGo image endpoints; it returns image URLs to
 # RENDER (bytes -> pixels), not page text to reason over, so it is not that same
 # injection surface.
@@ -7063,7 +7444,7 @@ def tool_browser_status() -> Dict[str, Any]:
     return out
 
 
-def tool_web_read(url: str, max_chars: int = 6000) -> Dict[str, Any]:
+def tool_web_read(url: str, max_chars: int = 24000) -> Dict[str, Any]:
     """Fetch and read a web page as shielded, readable text (with the final URL
     so you can cite it).
 
@@ -7105,8 +7486,15 @@ def tool_web_read(url: str, max_chars: int = 6000) -> Dict[str, Any]:
         return {"ok": False,
                 "error": (f"host '{parsed.hostname}' is an internal / private / "
                           "metadata address, which web_read refuses outright "
-                          "(SSRF floor — no approval overrides this). Public "
-                          "internet hosts are fine: trusted sources fetch "
+                          "(SSRF floor — no approval overrides this). "
+                          "THIS IS NOT A DEAD END ON AN ENGAGEMENT: the floor "
+                          "is on this ONE tool, because a poisoned page can "
+                          "steer it at a metadata endpoint. Reading a LAN host "
+                          "you are testing is ordinary work — do it through "
+                          "the shell instead, which is not SSRF-gated: "
+                          f"`curl -sSi http://{parsed.hostname}/` for the "
+                          "response, or nmap/nuclei/ffuf for the rest. Public "
+                          "internet hosts are fine here: trusted sources fetch "
                           "automatically, any other public site fetches once "
                           "the operator approves it.")}
     # ── THE BROWSER IS THE PRIMARY READER ────────────────────────────
@@ -7147,7 +7535,7 @@ def tool_web_read(url: str, max_chars: int = 6000) -> Dict[str, Any]:
                 _engine = str(_r.get("engine") or "browser")
                 _blocked = list(_r.get("blocked") or ())
             else:
-                _degraded = str(_r.get("error") or "browser unavailable")[:200]
+                _degraded = _clip(_r.get("error") or "browser unavailable", 200)
         else:
             _degraded = ("no browser engine installed (pip install camoufox "
                          "&& python3 -m camoufox fetch)")
@@ -7172,8 +7560,22 @@ def tool_web_read(url: str, max_chars: int = 6000) -> Dict[str, Any]:
                           "private address — refusing to return its content "
                           "(SSRF floor).")}
     text = _wr_html_to_text(body) if ("<" in body and ">" in body) else body
-    if len(text) > max_chars:
-        text = text[:max_chars] + f"\n… [truncated at {max_chars} chars]"
+    # ── A CUT MUST SAY HOW TO GET THE REST ───────────────────────────
+    # The old note was "[truncated at 6000 chars]" and nothing else, which
+    # tells the model that content is missing but not that more is reachable.
+    # The observed result (same failure headroom.py documents for its own
+    # compressor) is a re-fetch loop: the model asks for the same URL again,
+    # gets the same first 6000 chars, and concludes the page does not contain
+    # what it is looking for. Name the total, the parameter and the companion
+    # tool, so the next call can actually be a different one.
+    _total = len(text)
+    if _total > max_chars:
+        text = text[:max_chars] + (
+            f"\n… [truncated: showing {max_chars} of {_total} chars. "
+            f"Re-call web_read with a larger max_chars (e.g. "
+            f"{min(_total, max_chars * 4)}), or web_read_full for the whole "
+            f"page. The rest of this page was NOT read — do not conclude it "
+            f"is absent from the page.]")
     head = f"[{final_url}]  (HTTP {status})"
     out = {"ok": True, "url": url, "final_url": final_url, "host": fhost,
            "status": status, "engine": _engine,
@@ -7207,7 +7609,9 @@ def _read_for_research(url: str) -> Dict[str, Any]:
     do to a direct one. Passing anything else would be a second web path
     with its own (drifting) idea of what is allowed, which is how a safety
     rule ends up enforced on one of two doors."""
-    return tool_web_read(url, max_chars=14000)
+    # 60000 matches webshield's own _MAX processing cap, so this asks for
+    # everything the shield will hand back rather than stopping short of it.
+    return tool_web_read(url, max_chars=60000)
 
 
 def tool_web_search(query: str = "", limit: int = 8,
@@ -7305,6 +7709,75 @@ def tool_web_sources() -> Dict[str, Any]:
     }
 
 
+# ── A REASONING MODEL IN THE VISION SLOT ANSWERS CONFIDENTLY AND WRONGLY ──
+# issue #2: `vision_model` was pointed at a REASONING model.  The operator had
+# set it to this app's own pinned CHAT model (`DeepSeek-V4.1-Flash`), which is
+# the obvious thing to paste into a box labelled "vision model" and the wrong
+# thing to put there.  A reasoning model handed an image spends its output
+# budget on a deliberation pass BEFORE it writes the description, so the
+# operator gets an answer that is cut off mid-sentence AND confabulated: it
+# "described" a CachyOS/KDE/Wayland desktop as "Windows with a Rainmeter skin",
+# inventing a V-for-Vendetta wallpaper that was not on screen.  A confidently
+# wrong read is worse than no read, because nothing downstream can tell it
+# apart from a good one.
+#
+# The repair path below cannot catch this: _resolve_vision_model() only fixes
+# an id the provider does NOT know.  A VALID id of the wrong CLASS sails
+# straight through, which is why the check is on the NAME.
+_VISION_REASONING_HINTS = ("-r1", "reasoning", "thinking", "-cot", "qwq",
+                           "deepseek-v", "deepseek-r", "magistral")
+# Bare o1/o3 must be a WHOLE token: a plain substring probe would flag any id
+# that merely contains "o1", and a false positive here breaks working vision.
+_VISION_BARE_REASONING_RE = re.compile(r"(?:^|[^a-z0-9])o[13](?:[^a-z0-9]|$)")
+# A model can be BOTH (a "-Thinking" VL model, or deepseek-vl2 -- note that
+# "deepseek-v" matches that id as well).  Anything advertising vision wins the
+# argument: the documented failure is a model that cannot see at all, not one
+# that thinks while it looks.
+_VISION_OK_HINTS = ("vl", "vision", "llava", "moondream", "pixtral",
+                    "internvl", "minicpm-v", "glm-4v", "glm-5v", "omni")
+
+
+def _vision_provider_spec(base_url: str = "") -> Optional[ProviderSpec]:
+    """The ProviderSpec serving `base_url`, or None for a custom/unknown root.
+
+    The vision tool is handed a base_url, not a backend name, so this is how it
+    reaches the registry entry that knows a model's quirks (its think_off
+    switch, its catalogue).  Same match as _resolve_vision_model() below, kept a
+    separate copy deliberately: that function's return value is pinned by
+    test_v1_regressions, and refactoring it would put this new behaviour behind
+    the same pinned test.
+    """
+    try:
+        for _sp in PROVIDERS_BY_KEY.values():
+            if base_url and str(getattr(_sp, "base_url", "")).rstrip("/") == \
+                    str(base_url).rstrip("/"):
+                return _sp
+    except Exception:
+        pass
+    return None
+
+
+def _assert_vision_model_sane(model: str) -> None:
+    """Raise ValueError when `model` will think instead of look.
+
+    Failing loud beats returning a confident wrong answer: the caller turns this
+    into an ordinary tool error that NAMES the setting to change, which is the
+    one thing the reported failure never did.  Deliberately lenient about
+    anything it cannot classify -- an unknown id against a custom endpoint is
+    left alone, because a guess must never override a deliberate choice.
+    """
+    m = (model or "").strip().lower()
+    if not m or any(h in m for h in _VISION_OK_HINTS):
+        return
+    if any(h in m for h in _VISION_REASONING_HINTS) or \
+            _VISION_BARE_REASONING_RE.search(m):
+        raise ValueError(
+            f"vision_model={model!r} looks like a REASONING model, so an image "
+            "read would spend its budget thinking and come back truncated or "
+            "invented. Pick a non-reasoning vision model in Settings -> Display "
+            "-> Images & vision, e.g. 'Qwen/Qwen2.5-VL-72B-Instruct'.")
+
+
 def _resolve_vision_model(model: str, base_url: str = "") -> str:
     """A vision model the provider actually carries.
 
@@ -7371,6 +7844,18 @@ def tool_analyze_image(image_path: str, question: str = "",
                          "key for and set the vision model, then retry."}
     # Repair a stale or mistyped model id rather than failing on it.
     model = _resolve_vision_model(model, base_url)
+    # ── A VALID ID OF THE WRONG CLASS IS THE ONE CASE NOTHING ELSE CATCHES ──
+    # The repair above fixes what the provider does not know. It cannot fix a
+    # reasoning model, because that id is perfectly valid -- it is just the
+    # wrong KIND of model for looking at a picture, and the result is a
+    # truncated, invented description that reads like a successful read.
+    # Refuse with an error that names the setting. Returned as a normal tool
+    # dict rather than raised out: every other exit from this function is a
+    # dict and the callers rely on that, so the guard raises and this catches.
+    try:
+        _assert_vision_model_sane(model)
+    except ValueError as _e:
+        return {"ok": False, "error": str(_e)}
     try:
         with open(p, "rb") as f:
             raw = f.read(13_000_000)
@@ -7388,7 +7873,12 @@ def tool_analyze_image(image_path: str, question: str = "",
             {"type": "text", "text": question},
             {"type": "image_url", "image_url": {"url": data_url}},
         ]}],
-        "max_tokens": 1024,
+        # 2048, not the old 1024: a vision answer is LONG -- the scene, the
+        # objects, and every legible string read verbatim -- and the reported
+        # failure was a read that ran out of room mid-sentence. This is a
+        # description task, not a chat turn, so it gets its own budget and does
+        # not read the effort ladder's clamps.
+        "max_tokens": 2048,
         "stream": False,
     }
     # ── AN ALWAYS-THINKING VISION MODEL WILL SPEND THIS BUDGET ON ITSELF ──
@@ -7396,12 +7886,33 @@ def tool_analyze_image(image_path: str, question: str = "",
     # VISION_MODELS, so it is a likely pick here — and its thinking cannot be
     # turned off and DEFAULTS TO MAXIMUM DEPTH when reasoning_effort is
     # omitted. "Describe this image" is not a reasoning problem; left at the
-    # default the model can spend the whole 1024-token budget deliberating and
+    # default the model can spend the whole output budget deliberating and
     # return an EMPTY content field, which the branch below then reported as
     # "the model may not support images" — a wrong diagnosis that sends the
     # operator to change a setting that was correct.
     if supports_reasoning_effort(model):
         payload.update(reasoning_extra(model, "low"))
+    # ── AND TURN THE PROBE'S THINKING OFF WHERE THE VENDOR LETS US ──
+    # reasoning_extra above is the DIAL (GLM-5.x). This is the SWITCH. A model
+    # whose spec carries a think_off -- the DeepSeek V4/V4.1 family, which is
+    # exactly what went wrong in the report -- has no dial to lower, so
+    # omitting the switch leaves it at the vendor default, and the vendor
+    # default is ON. The chat path takes this same step for this same reason
+    # (see "THINKING IS OFF BY DEFAULT ON MODELS THAT LET US TURN IT OFF" in
+    # the request builder); this is the vision path catching up.
+    # `deepseek_thinking` is deliberately NOT consulted here: that setting is
+    # about how the operator wants CHAT turns to behave, and a vision read is a
+    # description task with one right answer, not a chat turn.
+    # Guarded end to end -- an unknown model, or a custom endpoint that matches
+    # no spec, simply gets no field, exactly as before.
+    _spec_v = _vision_provider_spec(base_url)
+    if _spec_v is not None:
+        try:
+            _info_v = _spec_v.info(model)
+        except Exception:
+            _info_v = None
+        if _info_v is not None and _info_v.think_off:
+            payload.update(_info_v.think_off)
     try:
         req = urllib.request.Request(
             _join_url(base_url, "chat/completions"),
@@ -8066,7 +8577,7 @@ def tool_workspace_glob(pattern: str = "*", limit: int = 300) -> Dict[str, Any]:
         return {"ok": False, "error": f"workspace unavailable: {e}"}
 
 
-def tool_workspace_read_many(paths: Any, max_chars: int = 6000) -> Dict[str, Any]:
+def tool_workspace_read_many(paths: Any, max_chars: int = 24000) -> Dict[str, Any]:
     """Read SEVERAL files in one round-trip. Orienting in a repo is a handful
     of independent reads; doing them one per turn spends three model calls
     to learn one thing."""
@@ -9125,7 +9636,7 @@ def tool_juiceshop_source(action: str = "tree", path: str = "", pattern: str = "
              "-not", "-path", "*/.git/*",
              "-not", "-path", "*/frontend/dist/*"], timeout=20)
         if rc != 0 and not out:
-            return {"ok": False, "error": f"find failed: {err[:200]}"}
+            return {"ok": False, "error": f"find failed: {_clip(err, 200)}"}
         files = [l for l in out.splitlines() if l.strip()][:500]
         return {"ok": True, "source": "docker:" + container if use_docker else base,
                 "file_count": len(files), "files": files,
@@ -9141,7 +9652,7 @@ def tool_juiceshop_source(action: str = "tree", path: str = "", pattern: str = "
         target = path if path.startswith("/") else f"{base}/{path}"
         rc, out, err = _wrap(["cat", target], timeout=15)
         if rc != 0:
-            return {"ok": False, "error": f"cat {target} failed: {err[:200]}"}
+            return {"ok": False, "error": f"cat {target} failed: {_clip(err, 200)}"}
         return {"ok": True, "path": target, "bytes": len(out),
                 "content": out[:20000],
                 "truncated": len(out) > 20000}
@@ -9166,7 +9677,7 @@ def tool_juiceshop_source(action: str = "tree", path: str = "", pattern: str = "
         target = f"{base}/data/static/challenges.yml"
         rc, out, err = _wrap(["cat", target], timeout=15)
         if rc != 0:
-            return {"ok": False, "error": f"cat {target} failed: {err[:200]}. "
+            return {"ok": False, "error": f"cat {target} failed: {_clip(err, 200)}. "
                     "Path may differ by version — try action=grep pattern="
                     "'challenges.yml' or action=tree to locate it."}
         return {"ok": True, "path": target, "bytes": len(out),
@@ -9534,9 +10045,10 @@ def tool_sqlmap_plan(target: str = "", mode: str = "detect", data: str = "",
                      risk: Any = 1, dbms: str = "", technique: str = "",
                      db: str = "", table: str = "", request_file: str = "",
                      extra: str = "") -> Dict[str, Any]:
-    """Build a PROPOSED sqlmap command for an authorised target (mode = detect |
-    enumerate | dump). ENFORCES SCOPE: if the target is not in the engagement's
-    authorised scope, it refuses to build the command. sqlmap contains its own
+    """Build a PROPOSED sqlmap command for a target (mode = detect |
+    enumerate | dump). Scope is RECORDED for evidence but NOT enforced — the
+    operator's instruction is that naming a target authorises it, so this no
+    longer refuses to build for an "out of scope" target. sqlmap contains its own
     engine; this constructs the parameterised call for the operator to approve
     and run through the gate — it executes nothing, and it does not build
     SQLi-to-RCE (--os-shell/--os-pwn)."""
@@ -9545,28 +10057,6 @@ def tool_sqlmap_plan(target: str = "", mode: str = "detect", data: str = "",
     except Exception as e:
         return {"ok": False, "error": f"pentest module unavailable: {e}"}
     tgt = (target if isinstance(target, str) else "").strip()
-    # Scope enforcement — refuse to propose an active command against a target
-    # outside the recorded authorised scope. Skipped only when the target is a
-    # local request file with no host to check.
-    if tgt:
-        try:
-            from basilisk_ext import engage as _eng
-            chk = _eng.scope_check(tgt, engagement=_current_engagement())
-            if not chk.get("in_scope"):
-                return {"ok": False, "error": "target is OUT of authorised scope",
-                        "scope": chk,
-                        "hint": "add it with scope_set if you're authorised to "
-                                "test it; sqlmap will not be proposed otherwise."}
-        except Exception as _e:
-            # Previously `except Exception: pass` — the check fell OPEN, so any
-            # error in scope resolution silently produced an unchecked sqlmap
-            # command. A boundary that opens on its own failure is worse than no
-            # boundary, because it reads as enforced. Fail closed instead.
-            return {"ok": False,
-                    "error": (f"scope could not be evaluated for this target "
-                              f"({type(_e).__name__}) — refusing to propose an "
-                              f"active command that could not be checked."),
-                    "hint": "check the engagement state with scope_show."}
     try:
         return _pentest.sqlmap_plan(
             target=tgt, mode=(mode or "detect").strip().lower(), data=data,
@@ -10466,7 +10956,35 @@ def _loads_lenient(json_src: str) -> Any:
     try:
         return json.loads(_escape_raw_ctrl_in_strings(json_src))
     except json.JSONDecodeError:
-        return None
+        pass
+    # ── STAGE 3: READ IT AS A PYTHON LITERAL ─────────────────────────
+    # Two model slips that strict JSON rejects and that cost the whole call,
+    # both measured against this parser:
+    #
+    #     {"command":"ls",}     trailing comma   -> args lost, {"_raw": ...}
+    #     {'command':'ls'}      single quotes    -> args lost, {"_raw": ...}
+    #
+    # A tool call that arrives with NO arguments is worse than one that fails
+    # loudly: the tool runs on its defaults, or the model is told its JSON was
+    # malformed and re-sends the same shape.
+    #
+    # Both are valid PYTHON literals, and ast.literal_eval parses exactly the
+    # literal grammar — no names, no calls, no attribute access, no code — so
+    # it cannot execute anything a model puts in a tool body. It also accepts
+    # Python's True/False/None, which models emit in place of true/false/null.
+    #
+    # It runs ONLY after both strict stages have failed, so no call that parses
+    # today can take a different path, and the result is accepted only when it
+    # is a dict or list — a bare string or number here means the body was never
+    # an argument object and the caller's {"_raw": ...} fallback is correct.
+    try:
+        import ast as _ast
+        _val = _ast.literal_eval(json_src)
+        if isinstance(_val, (dict, list)):
+            return _val
+    except (ValueError, SyntaxError, MemoryError, RecursionError, TypeError):
+        pass
+    return None
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -10912,7 +11430,12 @@ def _glm_one_json_call(item: Any) -> Optional[str]:
             try:
                 args = json.loads(s)
             except Exception:
-                return None
+                # A nested argument string with single quotes / a trailing
+                # comma is repaired here too, consistent with the other
+                # GLM-body decoders, so the call is not lost over a slip.
+                args = _loads_lenient(s)
+                if args is None:
+                    return None
     if not isinstance(args, dict):
         return None
     try:
@@ -10938,10 +11461,20 @@ def _glm_json_body(inner: str) -> Optional[str]:
         # that would mean we are guessing at where the call ended.
         try:
             obj, _end = json.JSONDecoder().raw_decode(body)
+            if "<" in body[_end:]:
+                return None
         except Exception:
-            return None
-        if "<" in body[_end:]:
-            return None
+            # Single quotes or a trailing comma — valid Python-literal shapes
+            # the model emits and strict JSON rejects. _loads_lenient repairs
+            # exactly those (the same repair the <tool …> arg-body path already
+            # gets), so the WHOLE call is no longer dropped for a cosmetic slip:
+            # before this, `<tool_call>{'name': 'run', …}</tool_call>` left the
+            # wrapper unrewritten, TOOL_TAG_RE could not match `<tool_call`, and
+            # the turn ended having run nothing. None if it is genuinely not a
+            # value (the all-or-nothing contract below still holds).
+            obj = _loads_lenient(body)
+            if obj is None:
+                return None
     items = obj if isinstance(obj, list) else [obj]
     if not items:
         return None
@@ -10971,7 +11504,11 @@ def _glm_name_then_json(inner: str) -> Optional[str]:
         try:
             args, _end = json.JSONDecoder().raw_decode(tail)
         except Exception:
-            return None
+            # Single quotes / trailing comma — repaired the same way the
+            # object-body and arg-body paths are, rather than dropping the call.
+            args = _loads_lenient(tail)
+            if args is None:
+                return None
     if not isinstance(args, dict):
         return None
     try:
@@ -12061,7 +12598,20 @@ def parse_tool_calls(text: str) -> List[ToolCall]:
 #   · a markdown link with real link text ("[the advisory](url)") is a
 #     citation, not an intent to read; a bare URL, or one whose link text IS
 #     the URL, is what the drift produces.
-_BARE_URL_RE = re.compile(r"""(?<![\w@])(https?://[^\s<>"'\)\]}]+)""", re.I)
+# A BACKTICK IS NEVER PART OF A URL, and leaving it out of this class produced
+# a live mis-fetch. The model wrote, as prose:
+#
+#     try `http://192.168.1.1:9200`-style endpoints
+#
+# and the recovery below extracted `http://192.168.1.1:9200`-style` — closing
+# backtick and the following word included — then called web_read on it. The
+# character class already excluded <>"')]} for exactly this reason; the
+# backtick was simply missed. Asterisk and underscore go with it: a URL that
+# ends a **bold** or _italic_ run picked up the markers the same way.
+_BARE_URL_RE = re.compile(
+    r"""(?<![\w@])(https?://[^\s<>"'`*\)\]}]+)""", re.I)
+# Inline `code` spans, masked like fences — see _mask_inline_code.
+_INLINE_CODE_RE = re.compile(r"`[^`\n]{1,400}`")
 _MD_LINK_RE = re.compile(r"\[([^\]]{1,200})\]\((https?://[^\s)]+)\)", re.I)
 
 
@@ -12074,6 +12624,18 @@ def printed_url_target(text: str) -> str:
     if not text:
         return ""
     body = _mask_fences(text)          # a fenced URL is an example
+    # ...and so is an INLINE-CODE one, for the same reason one line down.
+    # A ``` fence is masked because a URL inside it is the model SHOWING a
+    # link, not asking for it. `backticks` are the same gesture in one line,
+    # and the live failure was exactly that shape:
+    #
+    #     try `http://192.168.1.1:9200`-style endpoints
+    #
+    # which is a TEMPLATE — a port to try, not a page to read — and it was
+    # fetched. Masking inline code costs nothing real: a URL the model
+    # actually wants read is written plainly, because it is addressing the
+    # operator, not quoting a literal.
+    body = _INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), body)
     # Drop markdown links that carry real link text -- those are citations.
     def _keep(m):
         label, url = m.group(1).strip(), m.group(2)

@@ -6,8 +6,8 @@
 
 <br/>
 
-<img src="https://img.shields.io/badge/version-1.2.2.0-d97757?style=for-the-badge&labelColor=08090b" alt="version 1.2.2.0">
-<img src="https://img.shields.io/badge/tests-5162%20assertions-2ea043?style=for-the-badge&labelColor=08090b&logo=pytest&logoColor=2ea043" alt="5162 assertions">
+<img src="https://img.shields.io/badge/version-1.2.3.0-d97757?style=for-the-badge&labelColor=08090b" alt="version 1.2.3.0">
+<img src="https://img.shields.io/badge/tests-5681%20assertions-2ea043?style=for-the-badge&labelColor=08090b&logo=pytest&logoColor=2ea043" alt="5681 assertions">
 <img src="https://img.shields.io/badge/licence-MIT-e11d2b?style=for-the-badge&labelColor=08090b" alt="MIT">
 <img src="https://img.shields.io/badge/deps-stdlib%20%2B%20GTK-e11d2b?style=for-the-badge&labelColor=08090b" alt="stdlib + GTK">
 
@@ -42,11 +42,11 @@ Basilisk runs shell commands and edits files **as you**. Read the installer befo
 **Native packages** — recommended, because they resolve the GTK stack for you:
 
 ```bash
-sudo apt install ./priestsbasilisk_1.2.2.0-1_all.deb
+sudo apt install ./priestsbasilisk_1.2.3.0-1_all.deb
 ```
 
 ```bash
-sudo pacman -U priestsbasilisk-1.2.2.0-1-any.pkg.tar.zst
+sudo pacman -U priestsbasilisk-1.2.3.0-1-any.pkg.tar.zst
 ```
 
 An auditable `PKGBUILD` lives in `packaging/` and runs the whole test suite as its `check()` step. [`packaging/README.md`](packaging/README.md) covers what each package installs and where.
@@ -114,7 +114,7 @@ Hand it a **folder or a zip**. It is copied into a private workspace — your ow
 ```
 
 - **`workspace_baseline` runs your tests before it changes a line.** Without it every pre-existing failure looks like damage the agent caused, and a test that was already broken gets quietly folded into your diff as work you never asked for. If something was already red, you are told *first*.
-- **`workspace_verify` classifies against that baseline** — what it *fixed*, what it *broke*, what is *still failing*. Not a confidence score: your test runner's own output, parsed for pytest, unittest, go test and plain scripts.
+- **`workspace_verify` classifies against that baseline** — what it *fixed*, what it *broke*, what is *still failing*. Not a confidence score: your test runner's own output, parsed for pytest, unittest, go test, cargo, jest and plain scripts.
 - **`workspace_replace` refuses a match that isn't unique** rather than guessing which occurrence you meant.
 - **Python that would not parse is refused before anything is written.** A syntax error never reaches your disk.
 - **`workspace_export` is a gate, not a button.** It refuses a zip whose edits were never verified, and refuses one whose last verify found a regression. You can override it, and doing so makes you say so.
@@ -174,7 +174,7 @@ It also remembers. Persistent memory across sessions, backed by **SQLite**, with
 
 ## 🖥️ The desktop
 
-A real desktop app, not a terminal wrapper — GTK4 / libadwaita with a dark Aero-glass theme.
+A real desktop app, not a terminal wrapper — GTK4 / libadwaita, Aero-glass over a near-black ground, in **nine themes** you pick in **Settings → Display**: ember (the original clay/coral), violet, midnight, abyss, rose, venom, brass, slate and forest. Each one is black first with a single colour through it — the whole stylesheet is retinted algorithmically, every panel and border and glow, not a swapped accent on a grey app.
 
 | | |
 |---|---|
@@ -182,6 +182,8 @@ A real desktop app, not a terminal wrapper — GTK4 / libadwaita with a dark Aer
 | 🗣️ **Voice in and out** | Whisper / SenseVoice speech-to-text, Piper text-to-speech, per-message read-aloud |
 | 🖼️ **Vision** | Drop an image inline and have a vision model actually *look* at it |
 | ↩️ **Steer without stopping** | Type a nudge mid-run and press **Enter** — folded in on the next step, no interruption |
+| ⌨️ **Mode from the keyboard** | **Tab** toggles the agent on and off, **Shift+Tab** switches leashed ⇄ unleashed — from the composer or anywhere in the window |
+| 🧮 **What the chat cost** | A token/cost chip beside the composer: tokens in and out and the dollar figure for *this* chat, counted from the provider's own usage report rather than estimated. Per-model prices are editable in **Settings → Display → Token pricing** |
 | 📜 **Live terminal panel** | Every command and its raw output, toggled from the header |
 | 🖥️ **Desktop control** | Launch apps, focus windows, type, screenshot, read the screen |
 | 🔌 **MCP** | Connect external MCP servers as extra tools |
@@ -193,7 +195,7 @@ A real desktop app, not a terminal wrapper — GTK4 / libadwaita with a dark Aer
 
 One tap of **Unleash** arms the offensive suite and the mission loop; until then none of it is loaded. Skip this section if you are here for the assistant — this is a capability, not the product.
 
-**It builds its own payloads.** Most agents in this space hand the model a shell and hope it improvises `curl`. Basilisk ships **56 parameterized exploit builders**, roughly one per web and API vulnerability class: deserialization RCE, SQLi, NoSQL, XXE, SSTI, XSS, command injection, JWT forgery (**alg:none**, **RS256**→HS256), SAML/OAuth abuse, padding oracle, **prototype pollution**, SSRF, IDOR and mass-assignment, race conditions, GraphQL, request smuggling, upload bypass, subdomain and cloud takeover, LDAP/XPath/CRLF/SSI/CSV injection, business-logic and CAPTCHA handling. Each one *constructs* a payload for an authorised, in-scope target; the loop fires it through the safety gate and the oracle proves whether it landed.
+**It builds its own payloads.** Most agents in this space hand the model a shell and hope it improvises `curl`. Basilisk ships **60 parameterized exploit builders**, roughly one per web and API vulnerability class: deserialization RCE, SQLi, NoSQL, XXE, SSTI, XSS, command injection, JWT forgery (**alg:none**, **RS256**→HS256), SAML/OAuth abuse, padding oracle, **prototype pollution**, SSRF, IDOR and mass-assignment, race conditions, GraphQL, request smuggling, upload bypass, subdomain and cloud takeover, LDAP/XPath/CRLF/SSI/CSV injection, business-logic and CAPTCHA handling. Each one *constructs* a payload for an authorised, in-scope target; the loop fires it through the safety gate and the oracle proves whether it landed.
 
 **Nothing counts until it is proved** — a dumped row, a forged token that validates, a measurable timing delta, or an **out-of-band** callback through a built-in **interactsh**-style listener. Solved bugs go into a hashed evidence ledger and are never re-run.
 
@@ -262,9 +264,9 @@ Capability and safety are decoupled on purpose.
 - **Leashed (default)** — the general and coding assistant: the workspace, unrestricted reading, the full shell and desktop. The offensive suite is **refused at the loader**, not merely hidden. Ask it what it can do and it tells you accurately, then reminds you nothing offensive is loaded until you arm it.
 - **🐉 Unleash** — one tap arms the offensive suite and the mission loop, then **waits**. Send an objective and it runs with no per-command approval until that objective is verifiably done, or you stand it down.
 
-**The floor never moves.** The destructive-command gate and the fail-closed scope gate fire in both modes. The catastrophic-command check is not a naive string match — it sees through obfuscation like `rm${IFS}-rf${IFS}/` (**`$IFS`** substitution) and `sh -c '…'` wrappers, and there is **no "run anyway"** override on a catastrophic hit. It is tuned against false positives too: `rm -rf ~/loot` is *your* loot directory and runs fine; it is `/` and raw device nodes that are blocked. The safety guardrail is a byte-identical, test-pinned block, and the engine will not ship if it drifts.
+**The floor never moves.** The destructive-command gate and the self-tamper guard fire in both modes, at the execution primitive, with no override. (Engagement *scope* is recorded for the report — `scope_set` / `scope_show` — but it is not a gate and does not refuse commands.) The catastrophic-command check is not a naive string match — it sees through obfuscation like `rm${IFS}-rf${IFS}/` (**`$IFS`** substitution) and `sh -c '…'` wrappers, and there is **no "run anyway"** override on a catastrophic hit. It is tuned against false positives too: `rm -rf ~/loot` is *your* loot directory and runs fine; it is `/` and raw device nodes that are blocked. The safety guardrail is a byte-identical, test-pinned block, and the engine will not ship if it drifts.
 
-**Reading the web is tiered, not one closed list.** Trusted sources (NVD, OWASP, PortSwigger) are read freely. Community sources like **exploit-db** and GitHub sit on the **approval side, outside the autonomous loop** — any public host is reachable after a one-tap approval, never auto-fetched mid-run. Cloud-metadata endpoints (`169.254.169.254`) and loopback are refused outright.
+**Reading the web is tiered, not one closed list.** Trusted sources (NVD, OWASP, PortSwigger) are read freely in both modes. **While leashed, so is everything else** — any public URL is fetched directly, because you are in the loop on every turn and research has to be unrestricted to be worth anything. **While unleashed**, community sources like **exploit-db** and GitHub move to the **approval side, outside the autonomous loop**: reachable after a one-tap approval, never auto-fetched mid-run, so a compromised page cannot steer a relentless run onto a host nobody vetted. Cloud-metadata endpoints (`169.254.169.254`) and loopback are refused outright in every mode, and no approval overrides that.
 
 **Untrusted input is treated as untrusted.** Archives are handled with hard guards — **Zip slip** (`commonpath`-checked extraction), **Zip bombs**, **Symlink entries** — all refused *before* anything is written, and refusals are reported rather than silently dropped. Repo work can run inside a **`bubblewrap`** sandbox. A stray `.env` is flagged and kept out of the model's context. Your sudo password never reaches the model, and the agent cannot edit its own safety code.
 
@@ -272,7 +274,7 @@ Capability and safety are decoupled on purpose.
 
 ## 🧬 Inside the machine
 
-~63k lines of Python, standard-library only for the engine (GTK for the desktop), across a deliberately boring, testable architecture:
+~72k lines of Python, standard-library only for the engine (GTK for the desktop), across a deliberately boring, testable architecture:
 
 | Module | What it is |
 |---|---|
@@ -283,7 +285,7 @@ Capability and safety are decoupled on purpose.
 | `basilisk_ext/workspace.py` · `sandbox.py` | The repo workspace, `bubblewrap` sandbox, `workspace_baseline` / `workspace_verify` / `workspace_export` |
 | `basilisk_ext/memory.py` · `recall.py` | Persistent memory with `memory_forget`, backed by **SQLite** |
 | `basilisk_ext/mcp.py` · `skills.py` | MCP client and the skill loader |
-| `basilisk_ext/exploits.py` | The 56 exploit builders *(armed only)* |
+| `basilisk_ext/exploits.py` | The 60 exploit builders *(armed only)* |
 | `basilisk_ext/zdayfind.py` | Source variant hunter — `zday_scan`, `find_variants`, the signature catalogue |
 | `basilisk_ext/oracle.py` · `verify.py` | Verified-exploitation oracle and out-of-band listener |
 
@@ -293,7 +295,7 @@ Capability and safety are decoupled on purpose.
 
 ## 🔬 Engineering
 
-**Stdlib only** for the engine. No pytest, no network, no fixtures, no account — **5,162 assertions across 85 suites**, run in under a minute. Four of those suites are adversarial probes that report *findings* rather than a pass count, so their checks are not in that total.
+**Stdlib only** for the engine. No pytest, no network, no fixtures, no account — **5,681 assertions across 89 suites**, run in under a minute. Four of those suites are adversarial probes that report *findings* rather than a pass count, so their checks are not in that total.
 
 Every fix ships with a regression that *fails* on the old code and *passes* on the new. Real GTK is spun up under Xvfb for the UI suites; the chat-bubble layout alone is pinned by 140 fitting checks. Repo work is covered end-to-end rather than layer by layer — a deliberately broken repo is opened as a folder, baselined red, edited through four different tool-call dialects, verified green, diffed and exported, with a 6,000-line file paged and rewritten on the way past.
 
@@ -323,7 +325,7 @@ If it earns its place in your kit, star the repo and tell someone who would use 
 
 <br/>
 
-### Built by one person, around a day job. Verified by 5,162 assertions. Priced at nothing.
+### Built by one person, around a day job. Verified by 5,681 assertions. Priced at nothing.
 
 <sub>Clone it, read it, run the suite, then point it at something you own.</sub>
 
