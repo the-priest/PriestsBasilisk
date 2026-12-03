@@ -41,8 +41,6 @@
 #
 # Env overrides:
 #   BASILISK_REPO=the-priest/PriestsBasilisk  BASILISK_BRANCH=main  ./install.sh
-#   (that example installs the STABLE repo over this beta; see the note at
-#    GITHUB_REPO below, and expect the downgrade guard to stop you)
 #   SILICONFLOW_API_KEY=sk-... ./install.sh    # preset chat key, no prompt
 #   GROQ_API_KEY=gsk_...       ./install.sh    # preset STT key, no prompt
 #
@@ -181,16 +179,10 @@ for _a in "${OPTIONAL_ART[@]}"; do OPTIONAL_FILES+=("${ASSET_DIR}/${_a}"); done
 EXT_FILES=(__init__.py bench.py browser.py codescan.py engage.py exploits.py extman.py foresight.py headroom.py mcp.py memory.py \
            oracle.py juiceshop.py pentest.py reach.py research.py sandbox.py skills.py tasks.py verify.py webshield.py worker.py xbow.py \
            zdayfind.py workspace.py recall.py unblock.py)
-# THE BETA REPO'S INSTALLER MUST DEFAULT TO THE BETA REPO.
-# This file lives in PriestsBasilisk and defaulted to PriestsBasilisk — the
-# STABLE repo — so running it from a beta checkout silently fetched stable and
-# installed it over the beta:
-#
-#     [+] updating Basilisk 1.2.3.0 → 1.2.2.0
-#
-# i.e. a DOWNGRADE, reported as an update, which also overwrote every local
-# change in ~/.local/share/basilisk. Pointing it at its own repo is the fix;
-# BASILISK_REPO still overrides for anyone who wants stable on purpose.
+# This installer lives in the PriestsBasilisk repo and defaults to it.
+# BASILISK_REPO overrides the source for anyone who wants to pull from a fork
+# or a pre-release branch on purpose; the downgrade guard below still refuses
+# to replace a newer install with an older one unless BASILISK_ALLOW_DOWNGRADE=1.
 GITHUB_REPO="${BASILISK_REPO:-the-priest/PriestsBasilisk}"
 GITHUB_BRANCH="${BASILISK_BRANCH:-main}"
 
