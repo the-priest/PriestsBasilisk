@@ -23,6 +23,13 @@ jobs:
       # network. Each tests/test_*.py prints its own pass/fail and exits
       # non-zero on failure; we run them side by side and fail the job if any
       # one of them does.
+      - name: Install the pentest optional dependency (PyYAML)
+        # The engine suite is stdlib-only, but the nuclei/template tests exercise
+        # basilisk_ext/pentest.py, which uses PyYAML — the project's declared
+        # optional 'pentest' dependency. Install just that, so those tests run
+        # for real instead of being skipped. (No PyGObject: the GUI tests stub gi.)
+        run: python3 -m pip install "PyYAML>=6.0"
+
       - name: Check the version is consistent across all files
         run: bash tools/bump.sh --check
 
