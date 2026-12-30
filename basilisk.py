@@ -10394,6 +10394,13 @@ class MainWindow(Adw.ApplicationWindow):
         # In-memory only (a fresh run starts locked down again); the gate that
         # enforces this lives in _web_read_gated, not in the model's prompt.
         self._web_grants: set = set()
+        # One optional session-wide grant: when the operator allows public web
+        # reads for the whole engagement, the autonomous loop fetches any PUBLIC
+        # host without a per-domain prompt. The SSRF floor (internal / private /
+        # metadata) in tool_web_read is NOT affected — those stay hard-refused.
+        # Default off; an operator who always wants it sets the setting.
+        self._web_allow_all_public: bool = bool(
+            self.settings.get("web_unleashed_allow_all_public", False))
         # In-app sudo password cache. Held ONLY in memory, passed straight to
         # the sudo subprocess, never written to disk/log/history — the model
         # cannot see it. Entered once per chat; cleared when you start a new
@@ -12423,6 +12430,8 @@ class MainWindow(Adw.ApplicationWindow):
         # re-authorised in the new chat.
         self._clear_sudo_pw()
         self._web_grants = set()
+        self._web_allow_all_public = bool(
+            self.settings.get("web_unleashed_allow_all_public", False))
         self._load_chat(cid)
         self._refresh_sidebar()
         return False
@@ -18944,10 +18953,16 @@ class MainWindow(Adw.ApplicationWindow):
         UNLEASHED (autonomous) mode: the gate holds — TRUSTED sources fetch
         immediately; any OTHER public host is held outside the autonomous loop and
         needs a one-tap Allow, so a compromised page can't redirect a relentless
-        run to an unvetted host on its own.
+        run to an unvetted host on its own. The operator can lift that per-domain
+        step for the whole session in one tap (self._web_allow_all_public): then
+        any PUBLIC host fetches directly, and only the SSRF floor below remains.
 
         Either mode: internal / private / metadata hosts are refused by
         tool_web_read regardless (SSRF floor — no approval overrides that)."""
+        # Operator lifted the per-domain step for this session: any PUBLIC host
+        # fetches directly. tool_web_read still enforces the SSRF floor below.
+        if self._web_allow_all_public:
+            return tool_web_read(url, max_chars)
         if self._unleashed and web_read_tier(url) == "community":
             dom = self._web_grant_domain(self._url_host(url))
             if dom and dom not in self._web_grants:
@@ -19039,6 +19054,31 @@ class MainWindow(Adw.ApplicationWindow):
             pass
         # Tell the agent, right now, that it can proceed.
         self._notify_web_grant_to_agent(domain, pending_urls)
+
+    def _grant_web_all_public(self):
+        """Operator lifted the per-domain step for the WHOLE session: the
+        autonomous loop now fetches any PUBLIC host without asking each time.
+        The SSRF floor (internal / private / metadata / cloud-metadata) is
+        untouched — those stay hard-refused on every request and redirect hop,
+        in both modes, with no override. Marks pending community requests
+        granted and nudges the agent to retry the ones it was blocked on."""
+        self._web_allow_all_public = True
+        pending_urls = []
+        for n in self._notifications:
+            if n.get("kind") == "approval" and n.get("state") != "granted":
+                if n.get("url"):
+                    pending_urls.append(n.get("url"))
+                n["state"] = "granted"
+                n["read"] = True
+        self._save_notifications()
+        self._refresh_notifications()
+        try:
+            self.toast_overlay.add_toast(Adw.Toast.new(
+                "Public web reads allowed for this session — internal and "
+                "private hosts stay blocked."))
+        except Exception:
+            pass
+        self._notify_web_grant_to_agent("any public source", pending_urls)
 
     def _notify_web_grant_to_agent(self, domain: str, pending_urls):
         """Drop a note into the conversation naming the approved domain (and the
@@ -19142,6 +19182,19 @@ class MainWindow(Adw.ApplicationWindow):
                                     "clicked",
                                     lambda _b, h=_host: self._grant_web_host(h))
                                 row.append(btn)
+                                allbtn = Gtk.Button(
+                                    label="Allow all public sources "
+                                          "(this session)")
+                                allbtn.add_css_class("flat")
+                                allbtn.set_halign(Gtk.Align.START)
+                                allbtn.set_margin_top(4)
+                                allbtn.set_tooltip_text(
+                                    "Stop asking per domain for this run. "
+                                    "Internal and private hosts stay blocked.")
+                                allbtn.connect(
+                                    "clicked",
+                                    lambda _b: self._grant_web_all_public())
+                                row.append(allbtn)
                         self.notif_list_box.append(row)
         except Exception:
             pass
