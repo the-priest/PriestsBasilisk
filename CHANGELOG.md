@@ -1,3 +1,17 @@
+# v1.2.4.2
+
+**Stable hardening: a one-tap web-read grant that keeps the SSRF floor, the strictly-authorised-use reframe, and an installer that defaults to its own channel.**
+
+## Web reads
+- One optional **"Allow all public sources (this session)"** grant in the notifications panel: in an authorised unleashed run it lifts the per-domain approval so the loop fetches any PUBLIC host without a prompt each time.
+- The SSRF floor is untouched and cannot be overridden by the grant — internal / private / link-local / cloud-metadata hosts stay hard-refused by `tool_web_read` on every request and redirect hop, in both modes. The grant re-locks on a new chat. New test `tests/test_web_session_grant.py` pins all of that.
+
+## Positioning
+- README and site reframed to **strictly authorised security testing / penetration testing** — no general-assistant framing, an "authorised targets only" notice, and general computer help pointed at Chuck. The agent's own "YOUR OWN SOURCE" block and the site now reference the stable repo.
+
+## Installer
+- Each installer defaults to the repo it ships in; the stable one-liner no longer silently fetched beta over it. Both channels install into `~/.local/share/basilisk`, so whichever you run last wins — flip between stable and beta with one `BASILISK_REPO` override. README documents it.
+
 # v1.2.4.1
 
 **Boards, improved: a cockpit Live board, live satellite imagery, live

@@ -6,7 +6,7 @@
 
 <br/>
 
-<img src="https://img.shields.io/badge/version-1.2.4.1-d97757?style=for-the-badge&labelColor=08090b" alt="version 1.2.4.1">
+<img src="https://img.shields.io/badge/version-1.2.4.2-d97757?style=for-the-badge&labelColor=08090b" alt="version 1.2.4.2">
 <img src="https://img.shields.io/badge/tests-6018%20assertions-2ea043?style=for-the-badge&labelColor=08090b&logo=pytest&logoColor=2ea043" alt="5940 assertions">
 <img src="https://img.shields.io/badge/tools-191-e11d2b?style=for-the-badge&labelColor=08090b" alt="191 tools">
 <img src="https://img.shields.io/badge/licence-MIT-e11d2b?style=for-the-badge&labelColor=08090b" alt="MIT">
@@ -48,11 +48,11 @@ Basilisk runs shell commands and edits files **as you**. Read the installer befo
 **Native packages** — recommended, because they resolve the GTK stack for you:
 
 ```bash
-sudo apt install -o Dpkg::Options::=--force-confold -y ./priestsbasilisk_1.2.4.1-1_all.deb
+sudo apt install -o Dpkg::Options::=--force-confold -y ./priestsbasilisk_1.2.4.2-1_all.deb
 ```
 
 ```bash
-sudo pacman --noconfirm -U priestsbasilisk-1.2.4.1-1-any.pkg.tar.zst
+sudo pacman --noconfirm -U priestsbasilisk-1.2.4.2-1-any.pkg.tar.zst
 ```
 
 An auditable `PKGBUILD` lives in `packaging/` and runs the whole test suite as its `check()` step. [`packaging/README.md`](packaging/README.md) covers what each package installs and where.

@@ -1,3 +1,11 @@
+# v1.2.4.2
+
+**Stable hardening.**
+
+- **Web reads:** an optional one-tap "Allow all public sources (this session)" grant removes the per-domain prompt in an authorised unleashed run — and the SSRF floor stays un-overridable (internal / private / metadata hosts remain hard-refused). Pinned by a new test.
+- **Strictly authorised use:** README and site reframed to penetration testing of systems you own or are permitted to test; general help points to Chuck.
+- **Installer:** defaults to the repo it ships in (no accidental stable↔beta downgrade); both channels share one install dir, so whichever you run last is the one you get.
+
 # v1.2.4.1
 
 **The boards release — the cockpit Live board, live satellite imagery, live
