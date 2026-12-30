@@ -18958,7 +18958,8 @@ class MainWindow(Adw.ApplicationWindow):
         any PUBLIC host fetches directly, and only the SSRF floor below remains.
 
         Either mode: internal / private / metadata hosts are refused by
-        tool_web_read regardless (SSRF floor — no approval overrides that)."""
+        tool_web_read regardless (SSRF floor — no approval and no session
+        grant overrides that; the floor cannot be overridden)."""
         # Operator lifted the per-domain step for this session: any PUBLIC host
         # fetches directly. tool_web_read still enforces the SSRF floor below.
         if self._web_allow_all_public:
