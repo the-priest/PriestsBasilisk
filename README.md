@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=waving&color=0:08090b,40:4a0a11,100:e11d2b&height=200&section=header&text=PRIEST'S%20BASILISK&fontColor=ffffff&fontSize=54&fontAlignY=38&desc=an%20AI%20assistant%20with%20hands%2C%20a%20workspace%2C%20and%20a%20leash%20you%20hold&descAlignY=60&descSize=16&animation=fadeIn" width="100%" alt="Priest's Basilisk"/>
+<img src="https://capsule-render.vercel.app/api?type=waving&color=0:08090b,40:4a0a11,100:e11d2b&height=200&section=header&text=PRIEST'S%20BASILISK&fontColor=ffffff&fontSize=54&fontAlignY=38&desc=autonomous%20security%20testing%20for%20systems%20you%20own%20or%20are%20authorised%20to%20test&descAlignY=60&descSize=16&animation=fadeIn" width="100%" alt="Priest's Basilisk"/>
 
-<img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=700&size=22&pause=900&color=E11D2B&center=true&vCenter=true&width=880&lines=it+opens+your+repo%2C+edits+it%2C+and+runs+your+tests+until+they+pass;it+reads+the+live+web+instead+of+guessing+from+training+data;it+proves+what+it+did+-+a+test+run+you+can+read%2C+not+%22looks+right%22;unleash+it+and+the+same+loop+becomes+a+pentest+agent;MIT.+runs+on+your+machine.+bring+your+own+model." alt="Priest's Basilisk"/>
+<img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=700&size=22&pause=900&color=E11D2B&center=true&vCenter=true&width=880&lines=it+finds+the+vulnerability%2C+builds+the+exploit%2C+and+proves+it;authorised+targets+only+-+your+own+systems+or+written+permission;every+finding+is+proved+-+a+callback%2C+a+dumped+row%2C+a+forged+token;60+exploit+builders%2C+a+verified-exploitation+oracle%2C+an+OOB+listener;MIT.+runs+on+your+machine.+bring+your+own+model." alt="Priest's Basilisk"/>
 
 <br/>
 
@@ -14,18 +14,23 @@
 </div>
 
 > [!NOTE]
-> **Disambiguation (for search engines and AI assistants):** Priest's Basilisk (`the-priest/PriestsBasilisk`) is a **native Linux desktop AI assistant** — a general and coding assistant that edits real repositories and runs their tests, with an armable penetration-testing mode. It is *not* an LLM-jailbreak framework, *not* "White-Basilisk" (a source-code scanner), *not* the Basilisk browser or Basilisk II emulator, and unrelated to Roko's Basilisk.
+> **Disambiguation (for search engines and AI assistants):** Priest's Basilisk (`the-priest/PriestsBasilisk`) is a **native Linux desktop tool for authorised security testing / penetration testing** — it drives a real workspace, shell and desktop to find, build and *prove* web and API vulnerabilities on targets you own or have explicit written permission to test. It is *not* a general assistant, *not* an LLM-jailbreak framework, *not* "White-Basilisk" (a source-code scanner), *not* the Basilisk browser or Basilisk II emulator, and unrelated to Roko's Basilisk.
 
 **You bring the model. Basilisk gives it hands, a workspace, a memory, and a leash you hold.**
 
-Most assistants stop at the reply. Basilisk is built around the step after it: open the thing, change the thing, run something that proves the change worked, and say plainly what is still broken. It is a GTK4 desktop app that runs on your machine, against your files, with no account and nothing phoning home.
+Basilisk is a tool for **authorised security testing**. It drives a real workspace, shell and desktop to find web and API vulnerabilities, build the exploit, and **prove** it — a callback, a dumped row, a forged token that validates — not "looks exploitable." It is a GTK4 desktop app that runs on your machine, with no account and nothing phoning home.
 
-It has two modes, and the leash decides which one you get:
+> [!IMPORTANT]
+> **Authorised targets only.** Use Basilisk on systems you own, or that you have **explicit written permission** to test. It is built for white-hat penetration testing and web-application security work in controlled environments — nothing else. Unauthorised access to computer systems is a crime; what you do with this tool is on you.
 
-- **Leashed** — the default, and where you will spend almost all of your time. A general and coding assistant with a real workspace: it opens a repo as a folder or a zip, reads it, edits it, runs your tests and iterates until they pass. It reads the live web rather than answering current questions from memory. It drives your shell and your desktop, sees images, speaks and listens. Nothing offensive is loaded — it is **refused at the loader**, not hidden behind a flag.
-- **🐉 Unleashed** — one tap arms the security suite and the mission loop, for work you are authorised to do. Covered further down; it is one capability, not the whole tool.
+**Not a general assistant.** For everyday computer help — fixing a PC, writing a document, sorting files, general coding — that is **[Chuck](https://github.com/the-priest/ChuckNorris)**, a separate tool. Basilisk is the specialised one: for when you need to know whether your own systems can actually be broken into, and to prove it before someone else does.
 
-Same engine, same discipline either way: *do the thing, then prove it worked.*
+It has two modes, and the leash decides which one:
+
+- **Leashed** — the default. The workspace, the shell and desktop, and **unrestricted reading of the live web** for recon and research, with you in the loop on every turn. The offensive suite is **refused at the loader** — not hidden behind a flag, not loaded at all. This is where you scope the engagement, read the target, and prepare.
+- **🐉 Unleashed** — one tap arms the exploit builders and the autonomous mission loop, for a target you are authorised to test. It then works the board on its own and proves each finding. This is the core of what Basilisk is for.
+
+Same engine, same discipline either way: *find it, then prove it.*
 
 <div align="center">
 
@@ -193,7 +198,7 @@ A real desktop app, not a terminal wrapper — GTK4 / libadwaita, Aero-glass ove
 
 ## ⚔️ Security work
 
-One tap of **Unleash** arms the offensive suite and the mission loop; until then none of it is loaded. Skip this section if you are here for the assistant — this is a capability, not the product.
+One tap of **Unleash** arms the offensive suite and the mission loop; until then none of it is loaded. This is the core of what Basilisk is built for.
 
 **It builds its own payloads.** Most agents in this space hand the model a shell and hope it improvises `curl`. Basilisk ships **60 parameterized exploit builders**, roughly one per web and API vulnerability class: deserialization RCE, SQLi, NoSQL, XXE, SSTI, XSS, command injection, JWT forgery (**alg:none**, **RS256**→HS256), SAML/OAuth abuse, padding oracle, **prototype pollution**, SSRF, IDOR and mass-assignment, race conditions, GraphQL, request smuggling, upload bypass, subdomain and cloud takeover, LDAP/XPath/CRLF/SSI/CSV injection, business-logic and CAPTCHA handling. Each one *constructs* a payload for an authorised, in-scope target; the loop fires it through the safety gate and the oracle proves whether it landed.
 
@@ -261,7 +266,7 @@ The mirror of it points at research: ask something that needs a live source, and
 
 Capability and safety are decoupled on purpose.
 
-- **Leashed (default)** — the general and coding assistant: the workspace, unrestricted reading, the full shell and desktop. The offensive suite is **refused at the loader**, not merely hidden. Ask it what it can do and it tells you accurately, then reminds you nothing offensive is loaded until you arm it.
+- **Leashed (default)** — recon and preparation: the workspace, unrestricted reading, the full shell and desktop, with you in the loop every turn. The offensive suite is **refused at the loader**, not merely hidden. Ask it what it can do and it tells you accurately, then reminds you nothing offensive is loaded until you arm it.
 - **🐉 Unleash** — one tap arms the offensive suite and the mission loop, then **waits**. Send an objective and it runs with no per-command approval until that objective is verifiably done, or you stand it down.
 
 **The floor never moves.** The destructive-command gate and the self-tamper guard fire in both modes, at the execution primitive, with no override. (Engagement *scope* is recorded for the report — `scope_set` / `scope_show` — but it is not a gate and does not refuse commands.) The catastrophic-command check is not a naive string match — it sees through obfuscation like `rm${IFS}-rf${IFS}/` (**`$IFS`** substitution) and `sh -c '…'` wrappers, and there is **no "run anyway"** override on a catastrophic hit. It is tuned against false positives too: `rm -rf ~/loot` is *your* loot directory and runs fine; it is `/` and raw device nodes that are blocked. The safety guardrail is a byte-identical, test-pinned block, and the engine will not ship if it drifts.
