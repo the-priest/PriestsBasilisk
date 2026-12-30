@@ -158,6 +158,12 @@ _READ = set(re.findall(r'\bget\(\s*"([a-z_0-9]+)"', _ALL))
 _SCHEMA = set(kc.DEFAULT_SETTINGS)
 _PROVIDER_KEYS = ({f"{p.key}_api_key" for p in kc.PROVIDERS}
                   | {f"{p.key}_model" for p in kc.PROVIDERS}
+                  # base_url is generated per provider in basilisk_core
+                  # (DEFAULT_SETTINGS.setdefault, one per PROVIDERS entry) and
+                  # read generically through `settings.get(f"{pk}_base_url")`
+                  # in basilisk_voice.py — a literal `.get("siliconflow_base_url")`
+                  # also exists, but the opencode one only through the loop.
+                  | {f"{p.key}_base_url" for p in kc.PROVIDERS}
                   | {"groq_api_key"})   # Whisper STT keeps its own key row
 
 _ghost = sorted(_UI_WRITES - _SCHEMA - _PROVIDER_KEYS)

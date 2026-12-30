@@ -189,8 +189,13 @@ import basilisk_core as _kc  # noqa: E402
 
 _provider_keys = [p.key for p in _kc.PROVIDERS]
 ck(f"the registry has exactly the providers the installer should ask about "
-   f"({_provider_keys})", _provider_keys == ["siliconflow"],
+   f"({_provider_keys})", _provider_keys == ["siliconflow", "opencode"],
    "if a provider was added, the installer's prompt needs it too")
+for _prov in _provider_keys:
+    _env = f"{_prov.upper()}_API_KEY"
+    ck(f"install.sh knows about {_env} and {_prov}_api_key",
+       _env in _sh and f"{_prov}_api_key" in _sh,
+       "a registered provider with no key prompt cannot be configured at install")
 ck("DEFAULT_SETTINGS still points at that provider",
    _kc.DEFAULT_SETTINGS.get("active_provider") in _provider_keys)
 

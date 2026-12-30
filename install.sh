@@ -41,11 +41,13 @@
 #
 # Env overrides:
 #   BASILISK_REPO=the-priest/PriestsBasilisk  BASILISK_BRANCH=main  ./install.sh
+#   (that example installs the STABLE repo over this beta; see the note at
+#    GITHUB_REPO below, and expect the downgrade guard to stop you)
 #   SILICONFLOW_API_KEY=sk-... ./install.sh    # preset chat key, no prompt
 #   GROQ_API_KEY=gsk_...       ./install.sh    # preset STT key, no prompt
 #
 # One-liner install from GitHub:
-#   curl -fsSL https://raw.githubusercontent.com/the-priest/PriestsBasilisk/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/the-priest/priestsbasiliskbeta/main/install.sh | bash
 #
 
 set -eo pipefail   # NOTE: no -u — curl|bash leaves BASH_SOURCE empty
@@ -173,17 +175,29 @@ ASSET_DIR="assets/app"
 OPTIONAL_ART=(org.thepriest.basilisk.svg basilisk-dragon.svg basilisk-watermark.png basilisk-backdrop.jpg basilisk-cross.svg basilisk-avatar.png basilisk-logo.png basilisk-priest.png basilisk-sigil.svg basilisk-btn-settings.png basilisk-btn-bell.png basilisk-btn-terminal.png basilisk-btn-minimise.png basilisk-btn-close.png basilisk-btn-expand.png basilisk-btn-attach.png basilisk-btn-camera.png basilisk-btn-suggest.png basilisk-btn-sound.png basilisk-btn-unleash.png)
 OPTIONAL_FILES=(basilisk_btn_art.py)
 for _a in "${OPTIONAL_ART[@]}"; do OPTIONAL_FILES+=("${ASSET_DIR}/${_a}"); done
+# The Live board bundle: Leaflet JS/CSS + the marker/layer images it draws
+# with.  Nested under assets/app/liveboard/ in the repo and laid down as
+# ${INSTALL_DIR}/liveboard/ by the install step, so the remote path has to
+# fetch each file into ${TMP}/liveboard/ (see the curl loop below).
+LIVEBOARD_FILES=(leaflet.js leaflet.css images/layers.png images/layers-2x.png \
+                 images/marker-icon.png images/marker-icon-2x.png images/marker-shadow.png)
 # basilisk_ext sidecar modules — fetched in remote (curl|bash) mode so phones
 # and fresh boxes get the full toolset (headroom / verify / pentest plus the
 # memory/skills/foresight extensions), not just the core four files.
-EXT_FILES=(__init__.py bench.py browser.py codescan.py engage.py exploits.py extman.py foresight.py headroom.py mcp.py memory.py \
-           oracle.py juiceshop.py pentest.py reach.py research.py sandbox.py skills.py tasks.py verify.py webshield.py worker.py xbow.py \
-           zdayfind.py workspace.py recall.py unblock.py)
-# This installer lives in the PriestsBasilisk repo and defaults to it.
-# BASILISK_REPO overrides the source for anyone who wants to pull from a fork
-# or a pre-release branch on purpose; the downgrade guard below still refuses
-# to replace a newer install with an older one unless BASILISK_ALLOW_DOWNGRADE=1.
-GITHUB_REPO="${BASILISK_REPO:-the-priest/PriestsBasilisk}"
+EXT_FILES=(__init__.py bench.py browser.py codescan.py engage.py exploits.py extman.py foresight.py headroom.py intel.py live.py \
+           liveboard.py mcp.py memory.py netboard.py netwatch.py oracle.py osint.py juiceshop.py pentest.py reach.py research.py \
+           sandbox.py skills.py tasks.py verify.py webshield.py worker.py xbow.py zdayfind.py workspace.py recall.py unblock.py)
+# THE BETA REPO'S INSTALLER MUST DEFAULT TO THE BETA REPO.
+# This file lives in priestsbasiliskbeta and defaulted to PriestsBasilisk — the
+# STABLE repo — so running it from a beta checkout silently fetched stable and
+# installed it over the beta:
+#
+#     [+] updating Basilisk 1.2.3.0 → 1.2.2.0
+#
+# i.e. a DOWNGRADE, reported as an update, which also overwrote every local
+# change in ~/.local/share/basilisk. Pointing it at its own repo is the fix;
+# BASILISK_REPO still overrides for anyone who wants stable on purpose.
+GITHUB_REPO="${BASILISK_REPO:-the-priest/priestsbasiliskbeta}"
 GITHUB_BRANCH="${BASILISK_BRANCH:-main}"
 
 # How to re-invoke this installer in the hints we print.  Under `curl|bash`
@@ -759,6 +773,22 @@ else
     # rest of the script is untouched by the reorganisation.
     curl -fsSL "$url" -o "${TMP}/$(basename "${f}")" 2>/dev/null || true
   done
+  # Live board assets: keep the directory shape (liveboard/images/...) so the
+  # copy step lands them as ${INSTALL_DIR}/liveboard/ just like a local
+  # checkout.  Best-effort like the art above — a missing board must not fail
+  # the install, it just leaves the Live board without its map.
+  mkdir -p "${TMP}/liveboard/images"
+  for f in "${LIVEBOARD_FILES[@]}"; do
+    url="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/${ASSET_DIR}/liveboard/${f}"
+    curl -fsSL "$url" -o "${TMP}/liveboard/${f}" 2>/dev/null || true
+  done
+  if [ -s "${TMP}/liveboard/leaflet.js" ] && [ -s "${TMP}/liveboard/leaflet.css" ]; then
+    mkdir -p "${TMP}/${ASSET_DIR}"
+    cp -r "${TMP}/liveboard" "${TMP}/${ASSET_DIR}/liveboard"
+  else
+    warn "could not fetch live board assets — the Live board will not render"
+    rm -rf "${TMP}/liveboard"
+  fi
   # Sidecar (basilisk_ext): fetch the whole package so remote installs get the
   # headroom / verify / pentest features and the optional extensions, not
   # just the core.  Best-effort and self-guarding — if the package __init__
@@ -918,6 +948,25 @@ PYEOF
   else
     warn "basilisk_ext has a syntax error — skipping it; Basilisk will run without extensions"
   fi
+fi
+
+# ── 7a3. Install the board assets (Live board / Leaflet + marker images) ──
+# liveboard.py looks for leaflet.js, leaflet.css and images/* in
+# ${INSTALL_DIR}/liveboard/ (see _asset_dirs there).  Without them the Live
+# board opens on a "assets missing" page, which is exactly what a fresh
+# install.sh install used to do: assets/app/liveboard/ was in the repo and
+# the wheel but no install list ever copied it.
+if [ -d "${SRC_DIR}/${ASSET_DIR}/liveboard" ]; then
+  if [ -s "${SRC_DIR}/${ASSET_DIR}/liveboard/leaflet.js" ] && \
+     [ -s "${SRC_DIR}/${ASSET_DIR}/liveboard/leaflet.css" ]; then
+    mkdir -p "${INSTALL_DIR}/liveboard"
+    cp -r "${SRC_DIR}/${ASSET_DIR}/liveboard/." "${INSTALL_DIR}/liveboard/"
+    ok "live board assets installed at ${INSTALL_DIR}/liveboard"
+  else
+    warn "live board assets incomplete in ${SRC_DIR}/${ASSET_DIR}/liveboard — skipping them"
+  fi
+else
+  warn "live board assets not found (assets/app/liveboard) — the Live board will not render"
 fi
 
 # ── 7b. Install the icon (INLINE — guaranteed to exist) ───────────
@@ -1161,6 +1210,36 @@ else
   fi
 fi
 
+OPENCODE_KEY_TO_WRITE=""
+step "OpenCode Models API key (optional — free models)"
+# Second registered chat provider (basilisk_core.PROVIDERS).  The free tier is
+# gated to the OpenCode client, but Basilisk speaks the same OpenAI shape, so
+# a key is all it takes; no key just means the provider cannot be selected.
+if [ -n "${OPENCODE_API_KEY:-}" ]; then
+  OPENCODE_KEY_TO_WRITE="${OPENCODE_API_KEY}"
+  ok "using OPENCODE_API_KEY from environment"
+elif [ -f "${CONFIG_DIR}/settings.json" ] \
+     && python3 -c "import json; d=json.load(open('${CONFIG_DIR}/settings.json')); exit(0 if d.get('opencode_api_key') else 1)" 2>/dev/null; then
+  ok "existing OpenCode key preserved in settings"
+elif [ $NO_PROMPT -eq 1 ] || [ ! -t 0 ]; then
+  say "no OpenCode key — optional, add one in Settings → Backends to use its free models"
+else
+  echo
+  echo "  Optional.  A second chat provider with FREE zero-retention models"
+  echo "  (DeepSeek-V4.1-Flash, GLM-5.3-Flash).  Get a key at"
+  echo "    https://opencode.ai/auth"
+  echo "  Press ENTER to skip — SiliconFlow stays the default."
+  echo
+  printf "  OpenCode API key: "
+  read -r USER_OPENCODE_KEY
+  if [ -n "${USER_OPENCODE_KEY}" ]; then
+    OPENCODE_KEY_TO_WRITE="${USER_OPENCODE_KEY}"
+    ok "OpenCode key captured"
+  else
+    say "skipped — OpenCode stays unconfigured"
+  fi
+fi
+
 GROQ_KEY_TO_WRITE=""
 if [ $SKIP_GROQ -eq 0 ]; then
   step "Groq API key (optional — speech-to-text only)"
@@ -1197,12 +1276,14 @@ SETTINGS_FILE="${CONFIG_DIR}/settings.json"
 SETTINGS_FILE_PATH="${SETTINGS_FILE}" \
 NEW_GROQ_KEY="${GROQ_KEY_TO_WRITE}" \
 NEW_SF_KEY="${SF_KEY_TO_WRITE}" \
+NEW_OPENCODE_KEY="${OPENCODE_KEY_TO_WRITE}" \
 INSTALL_DIR_PATH="${INSTALL_DIR}" \
 python3 - <<'PYEOF'
 import json, os, sys
 settings_file = os.environ['SETTINGS_FILE_PATH']
 new_groq_key  = os.environ.get('NEW_GROQ_KEY', '')
 new_sf_key    = os.environ.get('NEW_SF_KEY', '')
+new_opencode_key = os.environ.get('NEW_OPENCODE_KEY', '')
 install_dir   = os.environ.get('INSTALL_DIR_PATH', '')
 
 # Source of truth: basilisk_core.DEFAULT_SETTINGS from the freshly-installed code.
@@ -1269,6 +1350,8 @@ if new_sf_key:
     out['siliconflow_api_key'] = new_sf_key
 if new_groq_key:
     out['groq_api_key'] = new_groq_key
+if new_opencode_key:
+    out['opencode_api_key'] = new_opencode_key
 
 os.makedirs(os.path.dirname(settings_file), exist_ok=True)
 with open(settings_file, "w") as f:

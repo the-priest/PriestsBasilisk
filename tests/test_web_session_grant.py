@@ -2,18 +2,6 @@
 """test_web_session_grant.py — the session-wide "allow all public sources" grant
 must remove the per-domain approval FRICTION without lowering the SSRF floor.
 
-The grant was added so an operator can lift the one-tap-per-domain approval for a
-whole unleashed engagement (instead of clicking Allow for github.com, then for
-example.com, then ...). It is a convenience, and a convenience must never become
-a hole. This file pins the two halves of that promise:
-
-  1. The floor does NOT move. Internal / private / link-local / reserved and
-     cloud-metadata hosts are refused by tool_web_read itself, with the grant on
-     or off, in either mode. No approval and no session grant can override it.
-  2. The grant short-circuits in code THROUGH tool_web_read (which carries the
-     floor), never past it, and the community gate it bypasses is still the one
-     tied to UNLEASHED (so leashed behaviour is unchanged).
-
 Pure stdlib, no network, no display. Run: python3 tests/test_web_session_grant.py
 """
 import os
@@ -46,8 +34,6 @@ _INTERNAL = [
 for h in _INTERNAL:
     ck(f"_is_internal_host({h!r})", kc._is_internal_host(h.strip("[]")))
 
-# The floor lives in tool_web_read, so it holds no matter what the GUI gate
-# decides — this is the layer the session grant hands control to.
 for u in ("http://169.254.169.254/latest/meta-data/",
           "http://127.0.0.1:8080/", "http://metadata.google.internal/",
           "http://192.168.0.1/admin"):
@@ -66,8 +52,8 @@ ck("internal host classifies as None (refused, never granted)",
 
 print("\n== the grant short-circuits THROUGH tool_web_read, not past the floor ==")
 _app = open(os.path.join(_ROOT, "basilisk.py"), encoding="utf-8").read()
-_gate = re.search(r"def _web_read_gated\(self.*?\n    def ", _app, re.S)
-_gate = _gate.group(0) if _gate else ""
+_g = re.search(r"def _web_read_gated\(self.*?\n    def ", _app, re.S)
+_gate = _g.group(0) if _g else ""
 ck("the session grant exists and is checked in the gate",
    "self._web_allow_all_public" in _gate)
 ck("when granted, it returns tool_web_read (which carries the SSRF floor)",
@@ -82,9 +68,6 @@ ck("the gate documents the floor as un-overridable",
    and ("cannot be overridden" in _gate.lower()
         or "no session" in _gate.lower()
         or "regardless" in _gate.lower()))
-
-# The grant is wiped when a new chat starts (locked down again), same as the
-# per-domain grants and the sudo password.
 ck("a new chat re-locks the session grant (reset beside _web_grants)",
    re.search(r"self\._web_grants = set\(\)\s*\n\s*"
              r"self\._web_allow_all_public = bool\(", _app) is not None,

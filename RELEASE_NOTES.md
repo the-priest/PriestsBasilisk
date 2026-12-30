@@ -1,3 +1,49 @@
+# v1.2.4.1
+
+**The boards release — the cockpit Live board, live satellite imagery, live
+cameras, and the Network board for the local LAN.**
+
+- **Live board** (`basilisk_ext/liveboard.py`): dark cockpit HUD, click-to-lock
+  with range ring and a telemetry card, sensor modes OPTIC / NVG / FLIR / IR,
+  four basemaps (DARK / SAT / LIVE daily VIIRS via NASA GIBS / VEC), ~720
+  Caltrans cameras and ~890 London TfL JamCams with the static image shown in
+  the card, flown-in parallel so a layer loads in seconds.
+- **Network board** (`basilisk_ext/netboard.py` + `netwatch.py`): private-LAN
+  survey from inside — interfaces, gateway, ARP/ICMP sweep, mDNS, OUI vendor,
+  port/banner fingerprint, per-subnet NEW/GONE history — as a radar view with
+  class filters, device cards, RESCAN and DEEP SCAN. Scan history lives in
+  `~/.local/share/basilisk/netwatch/`, never in git.
+- **Fixed**: the Leaflet bundle is now shipped by `install.sh` and declared in
+  the packaging (a remote install opened "assets missing"); `sandbox.py`'s
+  `RLIMIT_NPROC` clamp (64) no longer counts against the whole desktop UID, so
+  the bwrap tier runs again on a busy machine; the installer asks for the
+  OpenCode key as well as SiliconFlow; the `live_cameras` region list matches
+  its docstring (`london_tfl` restored).
+
+# v1.2.4.0
+
+**The God's-Eye release — a live global picture inside Basilisk.**
+
+## Live board (`basilisk_ext/liveboard.py`)
+
+A native GTK4 + WebKit6 global map, opened from the app menu (**Live board**):
+bundled Leaflet (offline), a dark basemap, clickable layer chips for flights,
+military traffic, satellites, earthquakes, fires, radio stations, public
+cameras, weather/cyclones and rocket launches, a place / lat,lon search,
+click-to-inspect popups, and background fetching so the map stays responsive.
+
+## Live feeds (`basilisk_ext/live.py`)
+
+Ten keyless, stdlib-only feeds through the same `web_read` door (SSRF floor +
+shield): `live_flights` (ADS-B, OpenSky fallback), `live_military`,
+`live_satellites` (CelesTrak GP + approximate sub-point), `live_quakes` (USGS),
+`live_fires` (WFIGS / FIRMS), `live_radio` (Radio Browser), `live_cameras`
+(public traffic cams), `live_weather` (Open-Meteo + NHC), `live_launches`
+(Launch Library 2), and `live_fold` — fold any feed into the `intel` fusion
+graph as entity nodes. Spatial helpers: `haversine`, `points_in_bbox`,
+`nearest`. 10 new tools (**187** total), split dispatch + batch path +
+`_WEB_TOOL_NAMES`, and an on-demand `live` persona group.
+
 # v1.2.3.0
 
 **The leashed-mode release: reads that are not cut short, a gate that stops

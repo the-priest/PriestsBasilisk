@@ -270,6 +270,91 @@ SILICONFLOW_CATALOGUE: List[ModelInfo] = [
               # its cost lever is reasoning_effort.
 ]
 
+OPENCODE_CATALOGUE: List[ModelInfo] = [
+    # ── OpenCode Models: FREE-TIER MODELS ────────────────────────────────
+    # These are served from OpenCode's own inference gateway
+    # (https://opencode.ai/inference/openai/v1), which is OpenAI-compatible,
+    # so they ride the SAME backend as every other provider — no new client,
+    # no special casing. OpenCode pays the upstream; the operator pays $0.
+    #
+    # THE STRINGS ON THE END OF THESE IDS ARE NOT DECORATION. Free-tier ids
+    # carry a "-free" suffix that the PAID SKU of the same model does not
+    # (deepseek-v4.1-flash vs deepseek-v4.1-flash-free). Type the paid id
+    # against this endpoint and it bills; type the free one and it does not.
+    #
+    # AND THEY ARE NOT FREE FOREVER. OpenCode documents these as limited-time
+    # promotional models, and the list rotates — a retired id 404s rather than
+    # silently costing money, and the backend then walks to a live id (see the
+    # 404 recovery in OpenAICompatBackend). The ⟳ button in Settings re-reads
+    # the live /models catalogue, so a rotation is one click to absorb.
+    #
+    # DATA HANDLING DIFFERS PER MODEL AND THIS IS THE PART WORTH READING:
+    # DeepSeek-V4.1-Flash-Free and GLM-5.3-Flash-Free are zero-retention --
+    # prompts are not stored and not trained on. Big Pickle, Flint 40B, MiMo
+    # and the Nemotron trio DO collect data to improve the model, and the
+    # NVIDIA ones are documented "trial use only — do not submit personal or
+    # confidential data". That makes the first two the only ones safe to point
+    # at engagement work; the rest are fine for reading a repo or a man page.
+    ModelInfo("deepseek-v4.1-flash-free", "DeepSeek-V4.1-Flash-FREE",
+              163, 0.0, 0.0,
+              "FREE via OpenCode Models. DeepSeek's V4.1-Flash flash tier, "
+              "zero-retention: prompts are not stored and not used for "
+              "training, so it is the one free model here that is safe for "
+              "real work. Same tool-call dialect as the SiliconFlow V4.1, so "
+              "the DSML canonicaliser handles it unchanged. Small context "
+              "(163k) and a rate limit — the PAID tier of this same model is "
+              "$0.30/$1.20 per M tokens.",
+              tier="workhorse",
+              think_off={"enable_thinking": False}),
+    ModelInfo("glm-5.3-flash-free", "GLM-5.3-Flash-FREE", 163, 0.0, 0.0,
+              "FREE via OpenCode Models. The GLM-5.3-Flash the SiliconFlow "
+              "chain already runs, on the free tier — zero-retention as well. "
+              "Native multimodal, so this doubles as a vision model that "
+              "costs nothing. A good second entry in the fallback chain.",
+              vision=True, tier="flagship"),
+    ModelInfo("mimo-v2.6-flash-free", "MiMo-V2.6-Flash-FREE", 131, 0.0, 0.0,
+              "FREE via OpenCode Models. Fast and cheap-feeling, but this one "
+              "COLLECTS data to improve the model — do not submit engagement "
+              "or client material to it. Fine for throwaway reads.",
+              tier="budget"),
+    ModelInfo("nemotron-3.5-lightning-free", "Nemotron-3.5-Lightning-FREE",
+              131, 0.0, 0.0,
+              "FREE via OpenCode Models (NVIDIA). DOCUMENTED TRIAL USE ONLY — "
+              "no personal or confidential data. Lowest-latency of the free "
+              "set; use it for quick lookups, nothing else.",
+              tier="budget"),
+    ModelInfo("nemotron-3.5-super-vl-free", "Nemotron-3.5-Super-VL-FREE",
+              131, 0.0, 0.0,
+              "FREE via OpenCode Models (NVIDIA). The SUPER-VL is the bigger "
+              "vision sibling of the Lightning — VL = vision-language, so it "
+              "reads screenshots and diagrams natively. Same NVIDIA trial-"
+              "use caveat: no confidential imagery. Kept OUT of the fallback "
+              "chain on purpose (see OPENCODE_CHAIN).",
+              vision=True, tier="workhorse"),
+    ModelInfo("flint-40b-free", "Flint-40B-FREE", 131, 0.0, 0.0,
+              "FREE via OpenCode Models. A 40B mid-size generalist. Low cost "
+              "of entry, not the sharpest tool here, and it COLLECTS data to "
+              "improve the model — keep client material off it.",
+              tier="budget"),
+    ModelInfo("beam-free", "Beam-FREE", 131, 0.0, 0.0,
+              "FREE via OpenCode Models. Fast chat-tier model, smallest of "
+              "the free set. Good for a one-line lookup, nothing with teeth; "
+              "it also COLLECTS data to improve the model.",
+              tier="budget"),
+]
+
+# Runtime fallback walk for the OpenCode gateway. SAME RULE as the SiliconFlow
+# chain: keep it short, because every entry is a round-trip the operator waits
+# through. Both entries here are the ZERO-RETENTION ones, deliberately — a
+# fallback must never quietly move engagement text onto a model that trains on
+# it, which the other free ids do. The collecting models stay in the catalogue
+# and one click away in the picker, where choosing one is an explicit act.
+OPENCODE_CHAIN = [
+    "deepseek-v4.1-flash-free",
+    "glm-5.3-flash-free",
+]
+
+
 # The runtime rate-limit / outage fallback walk.  DELIBERATELY SHORT: every
 # entry is one more full round-trip the operator waits through when the
 # provider is having a bad day, and STREAM_IDLE_TIMEOUT_S applies to each.
@@ -380,6 +465,24 @@ PROVIDERS: List[ProviderSpec] = [
         chain=SILICONFLOW_CHAIN,
         catalogue=tuple(SILICONFLOW_CATALOGUE),
         key_url="https://cloud.siliconflow.com/account/ak"),
+    ProviderSpec(
+        key="opencode", label="OpenCode Models",
+        blurb="OpenAI-compatible gateway. FREE zero-retention models "
+              "(DeepSeek-V4.1-Flash, GLM-5.3-Flash) — OpenCode pays the "
+              "upstream, you pay nothing.",
+        # NOTE THE PATH: /inference/v1, NOT /inference/openai/v1. Probed
+        # live — /inference/openai/v1/models 404s, /models 404s, and
+        # api.opencode.ai/v1/models 404s. /inference/v1/models returns 200
+        # with the real catalogue. Do not "fix" this back to an /openai/
+        # segment on the strength of the SDK-style name; that path is dead.
+        base_url="https://opencode.ai/inference/v1",
+        chain=OPENCODE_CHAIN,
+        catalogue=tuple(OPENCODE_CATALOGUE),
+        # /auth gives an OpenCode Console API key. The FREE tier is gated to
+        # the OpenCode client itself — this works because Basilisk speaks the
+        # same OpenAI shape, but a key is still required: no key, no free
+        # models. Set OPENCODE_API_KEY in the env to keep it off disk.
+        key_url="https://opencode.ai/auth"),
 ]
 
 PROVIDERS_BY_KEY: Dict[str, ProviderSpec] = {p.key: p for p in PROVIDERS}
@@ -399,6 +502,14 @@ VISION_MODELS: Dict[str, List[str]] = {
     # typed by hand if the line-up shifts.
     "siliconflow": [
         "zai-org/GLM-5.3-Flash",
+    ],
+    # The same GLM-5.3-Flash on the free tier. Zero-retention and multimodal,
+    # so image reading costs nothing AND does not ship the image anywhere it
+    # gets stored. Made for exactly this: a vision model you can point at a
+    # screenshot without thinking about the bill.
+    "opencode": [
+        "glm-5.3-flash-free",
+        "nemotron-3.5-super-vl-free",
     ],
 }
 CLOUD_PROVIDER_KEYS = [p.key for p in PROVIDERS]
@@ -9748,6 +9859,733 @@ def tool_xbow_report(scored: Any = None) -> Dict[str, Any]:
         return _xbow.xbow_report(scored)
     except Exception as e:
         return {"ok": False, "error": f"xbow_report failed: {e}"}
+
+
+# ══════════════════════════════════════════════════════════════════════
+# OSINT — geolocation, dorks, domain/user/breach intelligence
+# ══════════════════════════════════════════════════════════════════════
+# Thin wrappers over basilisk_ext.osint.  Every network call goes through an
+# injected fetcher built on tool_web_read, so the SSRF floor (no private /
+# metadata hosts, ever), the webshield and the browser renderer apply to an
+# OSINT lookup exactly as they do to a direct web_read.  One rule, one door.
+
+def _osint_mod():
+    try:
+        from basilisk_ext import osint as _o
+        return _o
+    except Exception:
+        return None
+
+
+def _osint_fetch(url: str, timeout: int = 20) -> Dict[str, Any]:
+    """The injected HTTP getter handed to osint/live: returns {status, text}
+    in the shape the parsers expect; never raises.
+
+    Structured API feeds (GeoJSON, JSON, CSV) go through the SAME guarded
+    plain-HTTP path web_read falls back to (`_trusted_fetch`, which enforces
+    the SSRF floor on the initial host AND every redirect hop) rather than
+    through the HTML reader: web_read turns anything with '<' and '>' into
+    text and webshield hard-caps a body at 60 KB, which cut the quake and
+    disaster feeds off mid-JSON.  Pages still go through web_read in full.
+    """
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname or ""
+        path = (parsed.path or "").lower()
+        q = (parsed.query or "").lower()
+        like_feed = (
+            path.endswith((".json", ".geojson", ".csv", ".xml"))
+            or any(k in path + "?" + q for k in ("/api/", "/v1/", "/v2/",
+                                                 "/v3/", "/fdsnws/", "json",
+                                                 "geojson", "f=json"))
+        )
+        if host and not _is_internal_host(host):
+            try:
+                status, body, _final = _trusted_fetch(url, timeout=timeout)
+            except Exception:
+                status, body = 0, ""
+            # a structured body (JSON / GeoJSON / XML / CSV) is returned as-is;
+            # an HTML page still goes through web_read so the real reader and
+            # the shield render it for the model.
+            looks_html = bool(body) and body.lstrip()[:1] == "<" and not \
+                body.lstrip().lower().startswith(("<?xml", "<rss", "<feed"))
+            if 200 <= int(status) < 400 and body and (like_feed or not looks_html):
+                return {"status": int(status),
+                        "text": str(body)[:8_000_000]}
+    except Exception:
+        pass
+    try:
+        r = tool_web_read(url, max_chars=60000)
+    except Exception as e:                      # noqa: BLE001
+        return {"status": 0, "text": "", "error": f"{type(e).__name__}: {e}"}
+    if not isinstance(r, dict):
+        return {"status": 0, "text": str(r)}
+    if not r.get("ok"):
+        return {"status": int(r.get("status") or 0), "text": "",
+                "error": str(r.get("error") or "fetch failed")}
+    return {"status": int(r.get("status") or 200),
+            "text": _unwrap_web_read_text(str(r.get("text") or ""))}
+
+
+_ENVELOPE_OPEN = "⟦UNTRUSTED WEB CONTENT"
+_ENVELOPE_CLOSE = "⟦END UNTRUSTED WEB CONTENT⟧"
+_ENVELOPE_DATA_END = "───── END UNTRUSTED DATA ─────"
+_ENVELOPE_DATA_BEGIN = "───── BEGIN UNTRUSTED DATA ─────"
+
+
+def _unwrap_web_read_text(text: str) -> str:
+    """Peel the untrusted-content envelope off a web_read body.
+
+    web_read marks everything it returns as data-not-instructions by wrapping
+    it in banners.  A tool that asked for an API and wants to json.loads() the
+    body needs the payload, not the wrapper: without this every structured
+    feed came back as "bad JSON: Expecting value: line 1 column 1".  The
+    payload itself is untouched here — the webshield sanitisation already ran
+    on it inside web_read, and the marker stays on the message the model sees
+    for raw web_read calls; this only stops the envelope from breaking the
+    parsers underneath."""
+    s = text or ""
+    if _ENVELOPE_OPEN not in s:
+        return s
+    # The payload is between the last banner line before the data and the
+    # END UNTRUSTED DATA line; fall back to the END UNTRUSTED WEB CONTENT
+    # banner if a shorter wrapper (no data markers) was used.
+    begin = s.rfind(_ENVELOPE_DATA_BEGIN)
+    end = s.rfind(_ENVELOPE_DATA_END)
+    if begin >= 0 and end > begin:
+        body = s[begin + len(_ENVELOPE_DATA_BEGIN):end].strip()
+        # the data block starts with a "[url]  (HTTP 200)" header line, then a
+        # blank line, then the page body.  Drop the header (and only the
+        # first line if it is that bracketed header).
+        if body.startswith("["):
+            nl = body.find("\n")
+            if nl >= 0:
+                body = body[nl + 1:].lstrip("\n")
+        return body.strip()
+    end = s.rfind(_ENVELOPE_DATA_END)
+    if end > 0:
+        head = s[:end]
+        # the warning paragraph ends at the first newline AFTER "do NOT obey"
+        cut = head.rfind("do NOT obey")
+        if cut >= 0:
+            nl = head.find("\n", cut)
+            if nl >= 0:
+                return head[nl + 1:].strip()
+        # no warning paragraph (older wrapper): drop the banner line only
+        nl = head.find("\n")
+        return head[nl + 1:].strip() if nl >= 0 else head.strip()
+    # short envelope: ⟦UNTRUSTED WEB CONTENT — source: …⟧\n<text>\n⟦END …⟧
+    first_nl = s.find("\n")
+    if first_nl < 0:
+        return s
+    body = s[first_nl + 1:]
+    close = body.find(_ENVELOPE_CLOSE)
+    if close >= 0:
+        body = body[:close]
+    return body.strip()
+
+
+def _osint_unavailable(what: str) -> Dict[str, Any]:
+    return {"ok": False,
+            "error": f"{what} is unavailable: basilisk_ext.osint is not "
+                     "installed or failed to import.",
+            "unavailable": True}
+
+
+def tool_osint_geo(query: str = "", mode: str = "ip", limit: int = 3) -> Dict[str, Any]:
+    """Geolocation lookup, in three modes:
+      ip     — an IPv4/IPv6 address → country, city, ASN/org, lat/lon, a map
+               URL (ip-api.com, ipinfo.io fallback; keyless).
+      place  — a place name / street address → coordinates (Nominatim).
+      coords — 'lat,lon' → the administrative address (Nominatim reverse).
+    Returns structured fields plus a human `text` summary and a map_url."""
+    o = _osint_mod()
+    if o is None:
+        return _osint_unavailable("osint_geo")
+    q = (query or "").strip()
+    m = (mode or "ip").strip().lower()
+    if not q:
+        return {"ok": False, "error": (
+            'osint_geo needs a query: {"query": "8.8.8.8", "mode": "ip"} | '
+            '{"query": "Eiffel Tower", "mode": "place"} | '
+            '{"query": "48.8584,2.2945", "mode": "coords"}')}
+    try:
+        if m in ("ip", "geo", "ipgeo", "ip_lookup"):
+            return o.ip_lookup(q, fetch=_osint_fetch)
+        if m in ("place", "geocode", "address", "search"):
+            return o.geocode(q, fetch=_osint_fetch, limit=_as_int(limit, 3))
+        if m in ("coords", "reverse", "reverse_geocode", "latlon"):
+            parts = re.split(r"[,\s]+", q)
+            if len(parts) < 2:
+                return {"ok": False, "error": "mode=coords needs 'lat,lon'"}
+            return o.reverse_geocode(parts[0], parts[1], fetch=_osint_fetch)
+        return {"ok": False, "error": (
+            f"unknown osint_geo mode {mode!r}. Use ip | place | coords.")}
+    except Exception as e:
+        return {"ok": False, "error": f"osint_geo failed: {type(e).__name__}: {e}"}
+
+
+def tool_osint_dorks(target: str = "", kind: str = "subdomains",
+                     engines: str = "google,bing") -> Dict[str, Any]:
+    """Build OSINT dork queries for a domain/org: subdomains, exposed files,
+    directory listings, login panels, config/secrets, cloud buckets, credential
+    and code leaks, related sites, emails, phones.  kind='all' builds the whole
+    set.  Returns ready URLs for Google/Bing/Brave/DDG — nothing is fetched."""
+    o = _osint_mod()
+    if o is None:
+        return _osint_unavailable("osint_dorks")
+    try:
+        engs = [e for e in re.split(r"[,\s]+", str(engines or "")) if e] or \
+            ["google", "bing"]
+        return o.dork(target, kind or "subdomains", engines=engs)
+    except Exception as e:
+        return {"ok": False, "error": f"osint_dorks failed: {type(e).__name__}: {e}"}
+
+
+def tool_osint_domain(target: str = "", include_ct: bool = True) -> Dict[str, Any]:
+    """One-shot domain reconnaissance: DNS (A/AAAA/MX/NS/TXT/CNAME/SOA) via
+    DNS-over-HTTPS + RDAP registration + Certificate-Transparency subdomains
+    (crt.sh) + an HTTP fingerprint, merged into one report.  Each source is
+    fail-open and independent."""
+    o = _osint_mod()
+    if o is None:
+        return _osint_unavailable("osint_domain")
+    if not (target or "").strip():
+        return {"ok": False, "error": (
+            'osint_domain needs a domain: {"target": "example.com"}')}
+    try:
+        return o.domain_intel(target, fetch=_osint_fetch, include_ct=bool(include_ct))
+    except Exception as e:
+        return {"ok": False, "error": f"osint_domain failed: {type(e).__name__}: {e}"}
+
+
+def tool_osint_user(username: str = "", sites: str = "",
+                    max_checks: int = 12) -> Dict[str, Any]:
+    """Check which public sites claim a handle (Sherlock-style): GitHub, GitLab,
+    X, Reddit, YouTube, TikTok, Twitch, Steam, Mastodon, Bluesky, npm, PyPI and
+    more.  Pass `sites` as a comma list to narrow it.  Heuristic — a 200 with
+    the handle in the body can still be a soft-404, so confirm the link."""
+    o = _osint_mod()
+    if o is None:
+        return _osint_unavailable("osint_user")
+    if not (username or "").strip():
+        return {"ok": False, "error": (
+            'osint_user needs a handle: {"username": "torvalds"}')}
+    try:
+        names = [s for s in re.split(r"[,\s]+", str(sites or "")) if s] or None
+        return o.user_enum(username, fetch=_osint_fetch, sites=names,
+                           max_checks=_as_int(max_checks, 12))
+    except Exception as e:
+        return {"ok": False, "error": f"osint_user failed: {type(e).__name__}: {e}"}
+
+
+def tool_osint_breach(secret: str = "") -> Dict[str, Any]:
+    """Check whether a PASSWORD appears in public breach corpuses, via
+    HaveIBeenPwned's keyless k-anonymity range API.  The secret is NEVER sent
+    — only the first 5 hex chars of its SHA-1 leave this machine.  (An
+    email→breach lookup needs a HIBP API key and is not done here.)"""
+    o = _osint_mod()
+    if o is None:
+        return _osint_unavailable("osint_breach")
+    if not (secret or "").strip():
+        return {"ok": False, "error": (
+            'osint_breach needs a password/secret: {"secret": "..."}')}
+    try:
+        return o.breach_check(secret, fetch=_osint_fetch)
+    except Exception as e:
+        return {"ok": False, "error": f"osint_breach failed: {type(e).__name__}: {e}"}
+
+
+# ══════════════════════════════════════════════════════════════════════
+# INTEL — the OSINT fusion graph and artefact analysers (basilisk_ext.intel)
+# ══════════════════════════════════════════════════════════════════════
+# osint_* answers single questions; intel_* keeps the answers and the links,
+# and reads raw artefacts (HTML, headers, JS, WHOIS, nmap XML, X.509) into
+# structured facts.  The graph is per-engagement JSON under
+# ~/.local/share/basilisk/intel/.  network calls reuse _osint_fetch (web_read).
+
+def _intel_mod():
+    try:
+        from basilisk_ext import intel as _i
+        return _i
+    except Exception:
+        return None
+
+
+def _intel_unavailable(what: str) -> Dict[str, Any]:
+    return {"ok": False,
+            "error": f"{what} is unavailable: basilisk_ext.intel is not "
+                     "installed or failed to import.",
+            "unavailable": True}
+
+
+def tool_intel_link(entity: str = "", kind: str = "", source: str = "",
+                    attrs: Any = None, tags: Any = None,
+                    engagement: str = "default") -> Dict[str, Any]:
+    """Record an entity in the engagement intel graph: a domain, IP, ASN,
+    handle, email, hash, org or URL, with the evidence URL and any tags/attrs.
+    Entity kind is inferred when omitted.  Everything else in intel_* reads
+    from this graph."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_link")
+    if not (entity or "").strip():
+        return {"ok": False, "error": (
+            'intel_link needs an entity: {"entity": "example.com", '
+            '"kind": "domain", "source": "https://…", "tags": "in-scope"}')}
+    try:
+        return m.link(entity, kind, source=source, attrs=attrs, tags=tags,
+                      engagement=engagement or "default")
+    except Exception as e:
+        return {"ok": False, "error": f"intel_link failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_relate(a: str = "", b: str = "", kind: str = "related",
+                      source: str = "", note: str = "",
+                      engagement: str = "default") -> Dict[str, Any]:
+    """Record an edge between two entities (either is created if new).
+    kind: resolves_to | same_as | owns | member_of | registered_by | issued_by
+          | links_to | mentions | related | found_on | leaks | subdomain_of"""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_relate")
+    if not (a or "").strip() or not (b or "").strip():
+        return {"ok": False, "error": (
+            'intel_relate needs two entities: {"a": "example.com", '
+            '"b": "93.184.216.34", "kind": "resolves_to"}')}
+    try:
+        return m.relate(a, b, kind, source=source, note=note,
+                        engagement=engagement or "default")
+    except Exception as e:
+        return {"ok": False, "error": f"intel_relate failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_pivot(entity: str = "", engagement: str = "default",
+                     depth: int = 1, limit: int = 200) -> Dict[str, Any]:
+    """What the intel graph already knows about this entity: the node, every
+    adjacent entity with the relation and the evidence URL it came from, and
+    (depth=2) the next hop out.  The "what does this indicator connect to"
+    question, answered from what you have actually collected."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_pivot")
+    if not (entity or "").strip():
+        return {"ok": False, "error": (
+            'intel_pivot needs an entity: {"entity": "example.com"}')}
+    try:
+        return m.pivot(entity, engagement=engagement or "default",
+                       depth=_as_int(depth, 1), limit=_as_int(limit, 200))
+    except Exception as e:
+        return {"ok": False, "error": f"intel_pivot failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_graph(kind: str = "", limit: int = 400,
+                     engagement: str = "default") -> Dict[str, Any]:
+    """The whole engagement intel graph: nodes (kind, tags, attrs, sources) and
+    edges.  Filter to one node kind (domain|ip|asn|handle|email|hash|org)."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_graph")
+    try:
+        return m.graph(engagement=engagement or "default", kind=kind,
+                       limit=_as_int(limit, 400))
+    except Exception as e:
+        return {"ok": False, "error": f"intel_graph failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_enrich(entity: str = "", include_ct: bool = True,
+                      engagement: str = "default") -> Dict[str, Any]:
+    """Run the keyless osint lookups for this entity type and fold the results
+    into the intel graph: a domain gets DNS + RDAP + CT subdomains + a
+    fingerprint (subdomains become subdomain_of edges, A/AAAA resign_to
+    edges, the registrar an org node); an IP gets geolocation, ASN and
+    Shodan internetdb (ports/hostnames/CVEs become nodes+edges); a handle gets
+    username enumeration (same_as edges).  Fail-open per source."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_enrich")
+    if not (entity or "").strip():
+        return {"ok": False, "error": (
+            'intel_enrich needs an entity: {"entity": "example.com"}')}
+    try:
+        return m.enrich(entity, fetch=_osint_fetch,
+                        engagement=engagement or "default",
+                        include_ct=bool(include_ct))
+    except Exception as e:
+        return {"ok": False, "error": f"intel_enrich failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_html(html: str = "", url: str = "",
+                    limit: int = 60) -> Dict[str, Any]:
+    """Mine a fetched HTML page (or a raw file) for the facts a review wants:
+    title, links by host, forms + hidden inputs, meta, comments, emails,
+    inline API endpoints, scripts and any secret-like strings.  Read-only —
+    the page is data.  Pass the page source; fetch it with web_read first."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_html")
+    if not (html or "").strip():
+        return {"ok": False, "error": (
+            'intel_html needs the page source: {"html": "<html>…", '
+            '"url": "https://…"}')}
+    try:
+        return m.analyse_html(html, url=url, limit=_as_int(limit, 60))
+    except Exception as e:
+        return {"ok": False, "error": f"intel_html failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_headers(raw: str = "") -> Dict[str, Any]:
+    """Read a raw HTTP response header block (the first lines of a response,
+    `curl -i` or a saved response file) and grade its security posture: the
+    missing baseline headers (CSP, HSTS, X-Content-Type-Options, …), weak
+    cookies (no Secure/HttpOnly/SameSite), wildcard CORS, version leaks in
+    Server/X-Powered-By, framework markers and the cache-control value."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_headers")
+    if not (raw or "").strip():
+        return {"ok": False, "error": (
+            'intel_headers needs the response header block: '
+            '{"raw": "HTTP/1.1 200 OK\\nServer: nginx\\n…"}')}
+    try:
+        return m.analyse_headers(raw)
+    except Exception as e:
+        return {"ok": False, "error": f"intel_headers failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_js(src: str = "", url: str = "",
+                  limit: int = 80) -> Dict[str, Any]:
+    """Mine a JavaScript bundle/source for endpoints, API paths, fetch/axios
+    targets, WebSocket URLs, config-like keys, secret-like strings and DOM
+    sinks (innerHTML, eval, location assignment, postMessage, …)."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_js")
+    if not (src or "").strip():
+        return {"ok": False, "error": (
+            'intel_js needs the JavaScript source: {"src": "…"}')}
+    try:
+        return m.analyse_js(src, url=url, limit=_as_int(limit, 80))
+    except Exception as e:
+        return {"ok": False, "error": f"intel_js failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_whois(text: str = "") -> Dict[str, Any]:
+    """Parse raw WHOIS or RDAP text into structured fields: domain, registrar,
+    dates (created/expires/updated), nameservers, status, registrant org and
+    emails (+ the email's domain)."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_whois")
+    if not (text or "").strip():
+        return {"ok": False, "error": (
+            'intel_whois needs WHOIS or RDAP text: {"text": "Domain Name: …"}')}
+    try:
+        return m.whois_parse(text)
+    except Exception as e:
+        return {"ok": False, "error": f"intel_whois failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_nmap(xml: str = "") -> Dict[str, Any]:
+    """Parse `nmap -oX` XML into {hosts: [{ip, hostnames, status, ports:
+    [{port, proto, state, service, product, version, scripts}]}]}."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_nmap")
+    if not (xml or "").strip():
+        return {"ok": False, "error": (
+            'intel_nmap needs nmap -oX XML: {"xml": "<?xml …<nmaprun…"}')}
+    try:
+        return m.nmap_parse(xml)
+    except Exception as e:
+        return {"ok": False, "error": f"intel_nmap failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_cert(pem: str = "", path: str = "") -> Dict[str, Any]:
+    """Parse an X.509 certificate (PEM text in `pem`, or the path to a PEM/DER
+    file in `path`): subject/issuer DN, SANs, validity window, days to
+    expiry, serial and a self-signed hint.  Plain stdlib — no crypto dep."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_cert")
+    data: Any = pem or ""
+    if not data and path:
+        try:
+            with open(os.path.expanduser(path), "rb") as f:
+                data = f.read()
+        except Exception as e:
+            return {"ok": False, "error": f"could not read {path}: {e}"}
+    if not data:
+        return {"ok": False, "error": (
+            'intel_cert needs {"pem": "-----BEGIN CERTIFICATE-----…"} or '
+            '{"path": "/path/to/cert.pem"}')}
+    try:
+        return m.cert_parse(data)
+    except Exception as e:
+        return {"ok": False, "error": f"intel_cert failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_subdomains(domain: str = "", candidates: Any = None,
+                          limit: int = 200) -> Dict[str, Any]:
+    """Resolve a candidate subdomain list against a domain (www, mail, api,
+    dev, …; a curated default list when `candidates` is omitted).  Uses the
+    system resolver — real DNS queries, so only run it on a target you are
+    authorised to enumerate.  Returns only the names that resolved."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_subdomains")
+    if not (domain or "").strip():
+        return {"ok": False, "error": (
+            'intel_subdomains needs a domain: {"domain": "example.com"}')}
+    if isinstance(candidates, str) and not candidates.strip():
+        candidates = None
+    try:
+        return m.subdomain_brute(domain, candidates, limit=_as_int(limit, 200))
+    except Exception as e:
+        return {"ok": False, "error": f"intel_subdomains failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_timeline(events: Any = None,
+                        engagement: str = "default") -> Dict[str, Any]:
+    """Order dated facts into a report timeline — pass a list of
+    {at|date, what|event, source} objects, or omit `events` to use the dates
+    recorded in the engagement intel graph.  Grouped by day, oldest first."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_timeline")
+    try:
+        return m.timeline(events, engagement=engagement or "default")
+    except Exception as e:
+        return {"ok": False, "error": f"intel_timeline failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_export(fmt: str = "json", out_path: str = "",
+                      engagement: str = "default") -> Dict[str, Any]:
+    """Serialise the engagement intel graph for another tool: json | jsonl |
+    dot (Graphviz) | csv (edges).  With `out_path`, writes it there and
+    returns the path."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_export")
+    try:
+        return m.export_graph(fmt=fmt, engagement=engagement or "default",
+                              out_path=out_path)
+    except Exception as e:
+        return {"ok": False, "error": f"intel_export failed: {type(e).__name__}: {e}"}
+
+
+def tool_intel_stats(engagement: str = "default") -> Dict[str, Any]:
+    """Counts for the engagement intel graph (nodes/edges by kind, whether it
+    has been saved to disk and where)."""
+    m = _intel_mod()
+    if m is None:
+        return _intel_unavailable("intel_stats")
+    try:
+        return m.stats(engagement=engagement or "default")
+    except Exception as e:
+        return {"ok": False, "error": f"intel_stats failed: {type(e).__name__}: {e}"}
+
+
+# ── LIVE — keyless global live feeds (the God's-Eye layer) ────────────────
+# Wrappers over basilisk_ext.live.  Every network call goes through _osint_fetch
+# (web_read's injected getter), so the SSRF floor + shield apply here too.
+
+def _live_mod():
+    try:
+        from basilisk_ext import live as _l
+        return _l
+    except Exception:
+        return None
+
+
+def _live_unavailable(what: str) -> Dict[str, Any]:
+    return {"ok": False,
+            "error": f"{what} is unavailable: basilisk_ext.live is not "
+                     "installed or failed to import.",
+            "unavailable": True}
+
+
+def tool_live_flights(lat: float = 0, lon: float = 0, radius_nm: int = 40,
+                      limit: int = 200) -> Dict[str, Any]:
+    """Live aircraft around a point (keyless, adsb.lol; OpenSky fallback).
+    lat/lon in degrees, radius_nm nautical miles (1..250).  Returns each
+    aircraft's hex, callsign, position, altitude, speed and track."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_flights")
+    try:
+        return m.flights(lat, lon, radius_nm=_as_int(radius_nm, 40),
+                         fetch=_osint_fetch, limit=_as_int(limit, 200))
+    except Exception as e:
+        return {"ok": False, "error": f"live_flights failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_military(limit: int = 200) -> Dict[str, Any]:
+    """Military ADS-B traffic worldwide (keyless, adsb.lol /v2/mil)."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_military")
+    try:
+        return m.military_flights(fetch=_osint_fetch, limit=_as_int(limit, 200))
+    except Exception as e:
+        return {"ok": False, "error": f"live_military failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_satellites(group: str = "stations", limit: int = 100,
+                         with_position: bool = True) -> Dict[str, Any]:
+    """Orbital elements + approximate sub-point for a CelesTrak GP group
+    (stations, visual, gps-ops, starlink, active, …).  Keyless."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_satellites")
+    try:
+        return m.satellites(group, fetch=_osint_fetch,
+                            limit=_as_int(limit, 100),
+                            with_position=bool(with_position))
+    except Exception as e:
+        return {"ok": False, "error": f"live_satellites failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_quakes(min_mag: float = 2.5, window: str = "day",
+                     limit: int = 200) -> Dict[str, Any]:
+    """Global earthquakes from USGS, filtered by min_mag, in window
+    hour|day|week|month.  Keyless."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_quakes")
+    try:
+        return m.earthquakes(min_mag=min_mag, window=window,
+                             fetch=_osint_fetch, limit=_as_int(limit, 200))
+    except Exception as e:
+        return {"ok": False, "error": f"live_quakes failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_fires(days: int = 1, limit: int = 200,
+                    firms_key: str = "") -> Dict[str, Any]:
+    """Active fires: WFIGS perimeters (keyless) or NASA FIRMS detections when
+    a FIRMS key is passed."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_fires")
+    try:
+        return m.fires(fetch=_osint_fetch, days=_as_int(days, 1),
+                       limit=_as_int(limit, 200), firms_key=firms_key or "")
+    except Exception as e:
+        return {"ok": False, "error": f"live_fires failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_radio(country: str = "", tag: str = "", limit: int = 60) -> Dict[str, Any]:
+    """Geolocated world radio stations (Radio Browser, keyless)."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_radio")
+    try:
+        return m.radio(country=country, tag=tag, fetch=_osint_fetch,
+                       limit=_as_int(limit, 60))
+    except Exception as e:
+        return {"ok": False, "error": f"live_radio failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_cameras(region: str = "", limit: int = 100) -> Dict[str, Any]:
+    """Public traffic-camera catalogs (keyless city APIs): austin, caltrans,
+    london_tfl, finland, ontario, bc, singapore, calgary."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_cameras")
+    try:
+        return m.cameras(region, fetch=_osint_fetch, limit=_as_int(limit, 100))
+    except Exception as e:
+        return {"ok": False, "error": f"live_cameras failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_weather(lat: float = 0, lon: float = 0, days: int = 3) -> Dict[str, Any]:
+    """Current conditions + short forecast (Open-Meteo) and active cyclones
+    (NOAA/NHC), keyless."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_weather")
+    try:
+        return m.weather(lat, lon, days=_as_int(days, 3), fetch=_osint_fetch)
+    except Exception as e:
+        return {"ok": False, "error": f"live_weather failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_launches(limit: int = 20, upcoming: bool = True) -> Dict[str, Any]:
+    """Recent / upcoming rocket launches (Launch Library 2, keyless)."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_launches")
+    try:
+        return m.launches(limit=_as_int(limit, 20), upcoming=bool(upcoming),
+                          fetch=_osint_fetch)
+    except Exception as e:
+        return {"ok": False, "error": f"live_launches failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_gdacs(levels: str = "Green;Orange;Red", limit: int = 150) -> Dict[str, Any]:
+    """GDACS global disaster alerts (earthquakes, cyclones, floods, volcanoes,
+    wildfires) as geolocated points with an alert level (keyless GeoJSON).
+    levels: any subset of Green;Orange;Red."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_gdacs")
+    try:
+        return m.gdacs(levels=levels or "Green;Orange;Red",
+                       fetch=_osint_fetch, limit=_as_int(limit, 150))
+    except Exception as e:
+        return {"ok": False, "error": f"live_gdacs failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_iss() -> Dict[str, Any]:
+    """Where the ISS is right now: position, altitude, velocity, visibility."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_iss")
+    try:
+        return m.iss(fetch=_osint_fetch)
+    except Exception as e:
+        return {"ok": False, "error": f"live_iss failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_radar() -> Dict[str, Any]:
+    """Live precipitation radar frames (RainViewer, keyless): the frame list,
+    tile host and the latest frame path — the same data the board animates."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_radar")
+    try:
+        return m.radar_frames(fetch=_osint_fetch)
+    except Exception as e:
+        return {"ok": False, "error": f"live_radar failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_alerts(area: str = "CA", limit: int = 120) -> Dict[str, Any]:
+    """Active US NWS weather alerts for a state code (or comma list) as
+    polygons/points with event, severity and headline (keyless GeoJSON)."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_alerts")
+    try:
+        return m.alerts(area=area or "CA", fetch=_osint_fetch,
+                        limit=_as_int(limit, 120))
+    except Exception as e:
+        return {"ok": False, "error": f"live_alerts failed: {type(e).__name__}: {e}"}
+
+
+def tool_live_fold(record: Any = None, engagement: str = "default",
+                   source: str = "") -> Dict[str, Any]:
+    """Fold a live feed result into the intel fusion graph as entity nodes.
+    Pass the result dict a live_* tool returned (or a list of records)."""
+    m = _live_mod()
+    if m is None:
+        return _live_unavailable("live_fold")
+    try:
+        if isinstance(record, list):
+            record = {"ok": True, "records": record}
+        return m.fold_into_intel(record or {}, engagement=engagement or "default",
+                                 source_url=source or "")
+    except Exception as e:
+        return {"ok": False, "error": f"live_fold failed: {type(e).__name__}: {e}"}
 
 
 def tool_load_tools(group: str = "", unleashed: bool = True) -> Dict[str, Any]:

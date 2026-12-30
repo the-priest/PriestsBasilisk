@@ -15,7 +15,7 @@
 # To package a BETA build instead, two things must happen together, or the
 # source= line 404s:
 #   1. tag the beta repo (git tag v<version> && git push origin v<version>)
-#   2. bump pkgver to match, and point url=/source= at PriestsBasilisk
+#   2. bump pkgver to match, and point url=/source= at priestsbasiliskbeta
 # The beta repo currently has no tags at all, which is why this still points
 # at the stable channel.
 #

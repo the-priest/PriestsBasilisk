@@ -145,7 +145,13 @@ print("\n== provider registry ==")
 ck("siliconflow is registered", "siliconflow" in C.PROVIDERS_BY_KEY)
 ck("groq is gone", "groq" not in C.PROVIDERS_BY_KEY)
 ck("google is gone", "google" not in C.PROVIDERS_BY_KEY)
-ck("exactly one chat provider", len(C.PROVIDERS_BY_KEY) == 1,
+# Two since the OpenCode Models gateway was added: SiliconFlow plus its
+# free zero-retention tier (DeepSeek-V4.1-Flash, GLM-5.3-Flash). The point of
+# this check was never "one" -- it is "nothing stale is still registered" and
+# "everything the UI can point at really exists". Pin the exact set instead of
+# a count, so adding a third by accident still trips it.
+ck("chat providers are exactly the two live gateways",
+   set(C.PROVIDERS_BY_KEY) == {"siliconflow", "opencode"},
    str(sorted(C.PROVIDERS_BY_KEY)))
 for _stale in ("groq", "google", "openai", "nope"):
     _m = dict(C.DEFAULT_SETTINGS)

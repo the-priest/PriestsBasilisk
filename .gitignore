@@ -1,34 +1,36 @@
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-.DS_Store
-*.swp
-*.bak
-*.orig
-backups/
-.idea/
-.vscode/
-.pytest_cache/
-.ruff_cache/
 
 # Build artefacts (PyInstaller, and `python3 -m build` for the PyPI wheel)
+# Local operator secrets and config - NEVER commit an API key.
+# Scan history and survey results stay on this machine, never in git.
+# This file holds every provider's key in plaintext.
+# release artifacts - built, never committed
+*.bak
+*.deb
+*.egg-info/
+*.netwatch.json__pycache__/
+*.orig
+*.pkg.tar.xz
+*.pkg.tar.zst
+*.pyc
+*.pyd
+*.pyo
+*.spec
+*.swp
+.DS_Store
+.eggs/
+.env
+.idea/
+.local/share/basilisk/netwatch/
+.pytest_cache/
+.ruff_cache/
+.venv/
+.vscode/
+PriestsBasilisk-*.zip
+SHA256SUMS
+__pycache__/
+backups/
 build/
 dist/
-*.spec
-*.egg-info/
-.eggs/
-.venv/
-venv/
-
-# release artifacts - built, never committed
-*.deb
-*.pkg.tar.zst
-*.pkg.tar.xz
-SHA256SUMS
-PriestsBasilisk-*.zip
-
-# Local operator secrets and config - NEVER commit an API key.
-# This file holds every provider's key in plaintext.
+netwatch/
 settings.json
-.env
+venv/

@@ -16,6 +16,10 @@ recursive-include tests *.py
 
 # Runtime art (also declared as package-data; belt and braces for the sdist).
 recursive-include assets *.png *.svg *.jpg *.webp *.py
+# The Live board bundle: Leaflet JS/CSS and the marker/layer images its CSS
+# pulls in.  Without these an sdist-built install opens "assets missing".
+recursive-include assets/app/liveboard *.js *.css
+recursive-include assets/app/liveboard/images *.png
 
 # Never ship build/VCS noise or a user's local state.
 global-exclude *.py[cod]

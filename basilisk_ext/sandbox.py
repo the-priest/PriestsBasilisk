@@ -81,11 +81,22 @@ def _rlimit_preexec(mem_mb: int, fsize_mb: int, nofile: int,
     than as a limit being hit.  The wall-clock timeout and the CPU limit are
     now the same number by construction.
     """
+    # Read the UID's task count HERE, in the parent, before the fork: reading
+    # /proc from the pre-exec child allocates after RLIMIT_AS is already in
+    # force (a 64 MB cap made os.listdir('/proc') raise MemoryError inside
+    # preexec_fn — "Exception occurred in preexec_fn", every run failed).
+    _cur_tasks = _uid_tasks()
+
     def _apply():
         # New session so we can kill the whole group on timeout.
         os.setsid()
         if not _POSIX_LIMITS:            # pragma: no cover - Windows
             return
+        # NPROC first: it only needs the parent-computed number, no allocation.
+        try:
+            _set_proc_limit(_cur_tasks)
+        except (ValueError, OSError):
+            pass
         soft = mem_mb * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (soft, soft))
         resource.setrlimit(resource.RLIMIT_CPU,
@@ -93,11 +104,77 @@ def _rlimit_preexec(mem_mb: int, fsize_mb: int, nofile: int,
         fz = fsize_mb * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_FSIZE, (fz, fz))
         resource.setrlimit(resource.RLIMIT_NOFILE, (nofile, nofile))
-        try:
-            resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
-        except (ValueError, OSError):
-            pass
     return _apply
+
+
+def _uid_tasks() -> int:
+    """Threads+processes currently owned by this UID, counted from /proc.
+
+    RLIMIT_NPROC is NOT a per-process limit: the kernel compares it against the
+    total task count of the real UID for the whole machine (it is the classic
+    fork-bomb brake, and threads count against it too).  So the limit is shared
+    with the operator's entire desktop session — KDE, the browser, the model
+    client this app talks to — and a firefox with 800 threads is enough to push
+    the UID past any small number.
+
+    0 when /proc is unreadable: the caller then leaves the limit alone.
+    """
+    uid = os.getuid()
+    n = 0
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return 0
+    for p in names:
+        if not p.isdigit():
+            continue
+        try:
+            if os.stat("/proc/" + p).st_uid != uid:
+                continue
+            with open("/proc/" + p + "/status", encoding="utf-8",
+                      errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("Threads:"):
+                        n += int(line.split()[1])
+                        break
+        except (OSError, ValueError):
+            continue
+    return n
+
+
+# How far above the UID's current task count the sandboxed child may grow.
+# The cap still exists — a fork bomb inside a skill dies with EAGAIN well
+# before it fills the box — but it has to sit ABOVE what the desktop already
+# uses, or the very first clone() the sandbox makes fails.
+_NPROC_HEADROOM = 512
+
+
+def _set_proc_limit(cur: int) -> None:
+    """Cap the UID's task growth, relative to what it already holds.
+
+    Was `setrlimit(RLIMIT_NPROC, (64, 64))`, which on a real desktop is fatal:
+    the limit applies to the whole UID, the desktop session already holds
+    >1000 threads, so bwrap's clone() and python's own start failed with
+    EAGAIN ("Creating new namespace failed: Resource temporarily
+    unavailable") and EVERY sandboxed run — every skill test, the whole
+    commit path — failed on any busy machine.
+
+    `cur` is the UID's task count measured in the PARENT (see
+    _rlimit_preexec); this runs after the fork and must not allocate.
+    """
+    soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)
+    if cur <= 0:
+        # Unknown baseline: only tighten if there is already a sane cap.
+        if hard == resource.RLIM_INFINITY and soft == resource.RLIM_INFINITY:
+            return
+        cur = 0
+    want = cur + _NPROC_HEADROOM
+    if hard != resource.RLIM_INFINITY:
+        want = min(want, hard)
+    if soft != resource.RLIM_INFINITY and want > soft and cur:
+        # Never RAISE the operator's own limit from inside a sandboxed child.
+        want = max(soft, cur + 1)
+    resource.setrlimit(resource.RLIMIT_NPROC, (want, want))
 
 
 def _scrubbed_env(scratch: str, allow_net: bool) -> Dict[str, str]:

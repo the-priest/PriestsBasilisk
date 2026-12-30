@@ -180,7 +180,7 @@ _BOOLEAN_FLAGS: Set[str] = {
     "--silent", "--insecure", "--location", "--head", "--verbose", "--fail",
     "--compressed", "--no-check-certificate", "--globoff",
     # nmap
-    "-Pn", "-sV", "-sC", "-sS", "-sT", "-sU", "-sn", "-A", "-O", "-v", "-vv",
+    "-Pn", "-sV", "-sC", "-sS", "-sT", "-sU", "-sn", "-A", "-O", "-vv",
     "-n", "-R", "-F", "--open", "--reason", "--traceroute", "-T0", "-T1",
     "-T2", "-T3", "-T4", "-T5",
     # nuclei / httpx / ffuf / gobuster

@@ -94,6 +94,17 @@ from basilisk_core import (
     tool_oracle_arm, tool_oracle_check, tool_oracle_status, tool_oracle_listen,
     tool_graph_ingest, tool_sqlmap_plan, tool_load_tools,
     tool_submit_flag, tool_xbow_score, tool_xbow_report,
+    tool_osint_geo, tool_osint_dorks, tool_osint_domain,
+    tool_osint_user, tool_osint_breach,
+    tool_intel_link, tool_intel_relate, tool_intel_pivot,
+    tool_intel_graph, tool_intel_enrich, tool_intel_html,
+    tool_intel_headers, tool_intel_js, tool_intel_whois,
+    tool_intel_nmap, tool_intel_cert, tool_intel_subdomains,
+    tool_intel_timeline, tool_intel_export, tool_intel_stats,
+    tool_live_flights, tool_live_military, tool_live_satellites,
+    tool_live_quakes, tool_live_fires, tool_live_radio,
+    tool_live_cameras, tool_live_weather, tool_live_launches, tool_live_fold,
+    tool_live_gdacs, tool_live_iss, tool_live_radar, tool_live_alerts,
     tool_juiceshop_score, tool_juiceshop_report,
     tool_juiceshop_next, tool_juiceshop_diff,
     tool_jwt_forge, tool_nosql_injection, tool_xxe_payload,
@@ -192,7 +203,7 @@ except Exception as _ve:  # noqa
 
 APP_ID  = "org.thepriest.basilisk"
 APP_NAME = "Basilisk"
-VERSION = "1.2.3.0"
+VERSION = "1.2.4.1"
 
 
 def _clip(s, n: int) -> str:
@@ -238,6 +249,15 @@ MAX_TOOL_CHAIN = 150
 _WEB_TOOL_NAMES = frozenset({
     "web_read", "web_search", "open_url", "web_sources", "image_search",
     "fetch", "browse", "read_url",
+    "osint_geo", "osint_dorks", "osint_domain", "osint_user", "osint_breach",
+    # intel_enrich and intel_subdomains reach the network (osint fetcher /
+    # system resolver); the rest of intel_* are graph and pure analysers.
+    "intel_enrich", "intel_subdomains",
+    # live_* reach the network (the keyless global feeds) — count as
+    # "went and looked" for the promise gate; live_fold is the pure graph one.
+    "live_flights", "live_military", "live_satellites", "live_quakes",
+    "live_fires", "live_radio", "live_cameras", "live_weather",
+    "live_launches", "live_iss", "live_radar", "live_gdacs", "live_alerts",
 })
 # ANSWER MODE stall recovery: how many times a turn may be pushed after the
 # model DESCRIBED its next action but emitted no tool call ("Let me grab the HN
@@ -10398,7 +10418,6 @@ class MainWindow(Adw.ApplicationWindow):
         # reads for the whole engagement, the autonomous loop fetches any PUBLIC
         # host without a per-domain prompt. The SSRF floor (internal / private /
         # metadata) in tool_web_read is NOT affected — those stay hard-refused.
-        # Default off; an operator who always wants it sets the setting.
         self._web_allow_all_public: bool = bool(
             self.settings.get("web_unleashed_allow_all_public", False))
         # In-app sudo password cache. Held ONLY in memory, passed straight to
@@ -11114,6 +11133,28 @@ class MainWindow(Adw.ApplicationWindow):
         # knows their provider, so that's gone — connectivity is now just the
         # green/red dot next to BASILISK in the sidebar header.)
 
+        # Live board — one-click globe button opening the God's-Eye map.
+        live_btn = Gtk.Button()
+        _globe = Gtk.Label(label="\u25c6")   # diamond/globe glyph
+        _globe.add_css_class("glyph-btn-label")
+        live_btn.set_child(_globe)
+        live_btn.add_css_class("glyph-btn")
+        live_btn.set_valign(Gtk.Align.CENTER)
+        live_btn.set_tooltip_text("Live board — global live map")
+        live_btn.connect("clicked", lambda *_: self._open_liveboard())
+        hb.pack_end(live_btn)
+
+        # Network board — everything on the local network this machine is on.
+        net_btn = Gtk.Button()
+        _net = Gtk.Label(label="\u2318")     # command/network glyph
+        _net.add_css_class("glyph-btn-label")
+        net_btn.set_child(_net)
+        net_btn.add_css_class("glyph-btn")
+        net_btn.set_valign(Gtk.Align.CENTER)
+        net_btn.set_tooltip_text("Network board — devices on your local network")
+        net_btn.connect("clicked", lambda *_: self._open_netboard())
+        hb.pack_end(net_btn)
+
         menu_btn = Gtk.MenuButton()
         _gear = Gtk.Label(label="\u2699")   # gear
         _gear.add_css_class("glyph-btn-label")
@@ -11124,6 +11165,8 @@ class MainWindow(Adw.ApplicationWindow):
         menu.append("Pin chat", "win.pin-chat")
         menu.append("Rename chat", "win.rename-chat")
         menu.append("Delete chat", "win.delete-chat")
+        menu.append("Live board", "win.liveboard")
+        menu.append("Network board", "win.netboard")
         menu.append("Settings", "win.settings")
         menu.append("About", "win.about")
         menu_btn.set_menu_model(menu)
@@ -11600,7 +11643,23 @@ class MainWindow(Adw.ApplicationWindow):
                 pass
 
     def _provider_has_key(self, key: str) -> bool:
-        return bool((self.settings.get(f"{key}_api_key", "") or "").strip())
+        """Is this provider usable for a model pick?
+
+        A key is the normal answer.  The exception is a provider whose
+        whole catalogue is free-tier: OpenCode Models serves those from its
+        own gateway and still wants a key, BUT hiding the entire provider
+        until a key is pasted means the operator cannot see what he is
+        being offered, and cannot pick a model to try.  So a provider whose
+        every catalogued model prices at zero is shown regardless -- picking
+        one without a key simply fails at request time with a clear auth
+        error, which is a better teacher than an invisible menu."""
+        if (self.settings.get(f"{key}_api_key", "") or "").strip():
+            return True
+        spec = next((p for p in PROVIDERS if p.key == key), None)
+        if spec is None or not spec.catalogue:
+            return False
+        return all((m.in_usd or 0.0) == 0.0 and (m.out_usd or 0.0) == 0.0
+                   for m in spec.catalogue)
 
     _TIER_ORDER = ("flagship", "workhorse", "budget")
     _TIER_LABEL = {
@@ -12043,6 +12102,8 @@ class MainWindow(Adw.ApplicationWindow):
             a.connect("activate", lambda *_: cb())
             self.add_action(a)
         add("settings", self._open_settings)
+        add("liveboard", self._open_liveboard)
+        add("netboard", self._open_netboard)
         add("about", self._open_about)
         add("rename-chat", self._rename_current_chat)
         add("delete-chat", self._delete_current_chat)
@@ -13873,6 +13934,40 @@ class MainWindow(Adw.ApplicationWindow):
         "submit_flag":        "submitting the flag",
         "xbow_score":         "scoring the benchmark",
         "xbow_report":        "building the scorecard",
+        "osint_geo":          "geolocating",
+        "osint_dorks":        "building OSINT dorks",
+        "osint_domain":       "running domain reconnaissance",
+        "osint_user":         "checking handles across sites",
+        "osint_breach":       "checking the breach corpus",
+        "intel_link":         "recording an entity",
+        "intel_relate":       "linking entities",
+        "intel_pivot":        "pivoting the intel graph",
+        "intel_graph":        "reading the intel graph",
+        "intel_enrich":       "enriching an entity",
+        "intel_html":         "mining a page",
+        "intel_headers":      "reading response headers",
+        "intel_js":           "mining JavaScript",
+        "intel_whois":        "parsing WHOIS",
+        "intel_nmap":         "parsing nmap XML",
+        "intel_cert":         "parsing a certificate",
+        "intel_subdomains":   "resolving subdomains",
+        "intel_timeline":     "building a timeline",
+        "intel_export":       "exporting the graph",
+        "intel_stats":        "counting the graph",
+        "live_flights":       "watching live flights",
+        "live_military":      "watching military traffic",
+        "live_satellites":    "tracking satellites",
+        "live_quakes":        "checking earthquakes",
+        "live_fires":         "checking active fires",
+        "live_radio":         "scanning world radio",
+        "live_cameras":       "checking public cameras",
+        "live_weather":       "checking the weather",
+        "live_launches":      "checking launches",
+        "live_fold":          "folding live records into the graph",
+        "live_gdacs":         "checking global disaster alerts",
+        "live_iss":           "tracking the ISS",
+        "live_radar":         "pulling weather radar",
+        "live_alerts":        "checking NWS alerts",
         "read_file":        "reading a file",
         "write_file":       "writing a file",
         "list_dir":         "listing files",
@@ -17240,6 +17335,149 @@ class MainWindow(Adw.ApplicationWindow):
                 a.get("results", a.get("records", a.get("items", []))))
         if n == "xbow_report":
             return lambda: tool_xbow_report(a.get("scored", a.get("result", a)))
+        # OSINT — geolocation, dorks, domain/user/breach intel.  These reach
+        # the public internet through the SAME web_read door as web_search
+        # (SSRF floor + shield), but each call is a fresh getattr-timestamped
+        # lookup, never a side effect on the box, so they batch like any other
+        # read-only lookup.
+        if n == "osint_geo":
+            return lambda: tool_osint_geo(
+                a.get("query", a.get("target", a.get("q", a.get("ip", "")))),
+                a.get("mode", a.get("kind", "ip")),
+                i(a.get("limit", 3), 3))
+        if n == "osint_dorks":
+            return lambda: tool_osint_dorks(
+                a.get("target", a.get("domain", a.get("query", ""))),
+                a.get("kind", a.get("type", "subdomains")),
+                a.get("engines", a.get("engine", "google,bing")))
+        if n == "osint_domain":
+            return lambda: tool_osint_domain(
+                a.get("target", a.get("domain", a.get("host", ""))),
+                a.get("include_ct", True) not in (False, "false", "0", 0, None))
+        if n == "osint_user":
+            return lambda: tool_osint_user(
+                a.get("username", a.get("handle", a.get("user", ""))),
+                a.get("sites", a.get("site", "")),
+                i(a.get("max_checks", 12), 12))
+        if n == "osint_breach":
+            return lambda: tool_osint_breach(
+                a.get("secret", a.get("password", a.get("value", ""))))
+        # INTEL — the fusion graph + artefact analysers.  Graph reads/writes
+        # and pure parsers here; the two that touch the network
+        # (intel_enrich, intel_subdomains) are in _WEB_TOOL_NAMES so the
+        # batch path keeps them sequential.
+        if n == "intel_link":
+            return lambda: tool_intel_link(
+                a.get("entity", a.get("id", a.get("value", ""))),
+                a.get("kind", a.get("type", "")),
+                a.get("source", a.get("url", "")),
+                a.get("attrs"), a.get("tags", a.get("tag")),
+                a.get("engagement", "default"))
+        if n == "intel_relate":
+            return lambda: tool_intel_relate(
+                a.get("a", a.get("from", a.get("src", ""))),
+                a.get("b", a.get("to", a.get("dst", ""))),
+                a.get("kind", a.get("type", "related")),
+                a.get("source", a.get("url", "")), a.get("note", ""),
+                a.get("engagement", "default"))
+        if n == "intel_pivot":
+            return lambda: tool_intel_pivot(
+                a.get("entity", a.get("id", a.get("value", ""))),
+                a.get("engagement", "default"),
+                i(a.get("depth", 1), 1), i(a.get("limit", 200), 200))
+        if n == "intel_graph":
+            return lambda: tool_intel_graph(
+                a.get("kind", a.get("type", "")), i(a.get("limit", 400), 400),
+                a.get("engagement", "default"))
+        if n == "intel_enrich":
+            return lambda: tool_intel_enrich(
+                a.get("entity", a.get("target", a.get("query", ""))),
+                a.get("include_ct", True) not in (False, "false", "0", 0, None),
+                a.get("engagement", "default"))
+        if n == "intel_html":
+            return lambda: tool_intel_html(
+                a.get("html", a.get("content", a.get("text", ""))),
+                a.get("url", a.get("source", "")), i(a.get("limit", 60), 60))
+        if n == "intel_headers":
+            return lambda: tool_intel_headers(
+                a.get("raw", a.get("headers", a.get("text", ""))))
+        if n == "intel_js":
+            return lambda: tool_intel_js(
+                a.get("src", a.get("source", a.get("text", a.get("code", "")))),
+                a.get("url", a.get("source_url", "")), i(a.get("limit", 80), 80))
+        if n == "intel_whois":
+            return lambda: tool_intel_whois(
+                a.get("text", a.get("raw", a.get("whois", ""))))
+        if n == "intel_nmap":
+            return lambda: tool_intel_nmap(
+                a.get("xml", a.get("raw", a.get("text", ""))))
+        if n == "intel_cert":
+            return lambda: tool_intel_cert(
+                a.get("pem", a.get("cert", a.get("text", ""))),
+                a.get("path", a.get("file", "")))
+        if n == "intel_subdomains":
+            return lambda: tool_intel_subdomains(
+                a.get("domain", a.get("target", a.get("host", ""))),
+                a.get("candidates", a.get("wordlist", a.get("names"))),
+                i(a.get("limit", 200), 200))
+        if n == "intel_timeline":
+            return lambda: tool_intel_timeline(
+                a.get("events", a.get("items")), a.get("engagement", "default"))
+        if n == "intel_export":
+            return lambda: tool_intel_export(
+                a.get("fmt", a.get("format", "json")),
+                a.get("out_path", a.get("path", "")),
+                a.get("engagement", "default"))
+        if n == "intel_stats":
+            return lambda: tool_intel_stats(a.get("engagement", "default"))
+        # LIVE — keyless global feeds.  Network reads (through the web_read
+        # door); listed in _WEB_TOOL_NAMES so the batch path keeps them
+        # sequential rather than racing several feeds at once.
+        if n == "live_flights":
+            return lambda: tool_live_flights(
+                a.get("lat", 0), a.get("lon", 0),
+                i(a.get("radius_nm", 40), 40), i(a.get("limit", 200), 200))
+        if n == "live_military":
+            return lambda: tool_live_military(i(a.get("limit", 200), 200))
+        if n == "live_satellites":
+            return lambda: tool_live_satellites(
+                a.get("group", "stations"), i(a.get("limit", 100), 100),
+                a.get("with_position", True) not in (False, "false", "0", 0, None))
+        if n == "live_quakes":
+            return lambda: tool_live_quakes(
+                float(a.get("min_mag", 2.5) or 2.5),
+                a.get("window", "day"), i(a.get("limit", 200), 200))
+        if n == "live_fires":
+            return lambda: tool_live_fires(
+                i(a.get("days", 1), 1), i(a.get("limit", 200), 200),
+                a.get("firms_key", ""))
+        if n == "live_radio":
+            return lambda: tool_live_radio(
+                a.get("country", ""), a.get("tag", ""), i(a.get("limit", 60), 60))
+        if n == "live_cameras":
+            return lambda: tool_live_cameras(
+                a.get("region", ""), i(a.get("limit", 100), 100))
+        if n == "live_weather":
+            return lambda: tool_live_weather(
+                a.get("lat", 0), a.get("lon", 0), i(a.get("days", 3), 3))
+        if n == "live_launches":
+            return lambda: tool_live_launches(
+                i(a.get("limit", 20), 20),
+                a.get("upcoming", True) not in (False, "false", "0", 0, None))
+        if n == "live_gdacs":
+            return lambda: tool_live_gdacs(
+                a.get("levels", "Green;Orange;Red"), i(a.get("limit", 150), 150))
+        if n == "live_iss":
+            return lambda: tool_live_iss()
+        if n == "live_radar":
+            return lambda: tool_live_radar()
+        if n == "live_alerts":
+            return lambda: tool_live_alerts(
+                a.get("area", "CA"), i(a.get("limit", 120), 120))
+        if n == "live_fold":
+            return lambda: tool_live_fold(
+                a.get("record", a.get("feed", a.get("result"))),
+                a.get("engagement", "default"), a.get("source", ""))
         # Pure system / desktop sensing (independent subprocesses).
         if n == "system_info":
             return tool_system_info
@@ -18284,6 +18522,155 @@ class MainWindow(Adw.ApplicationWindow):
                     a.get("results", a.get("records", a.get("items", []))))),
             "xbow_report":        lambda a: self._tool_simple(
                 lambda: tool_xbow_report(a.get("scored", a.get("result", a)))),
+            # ── OSINT: geolocation, dorks, domain/user/breach intel ──
+            # Every network call inside goes through tool_web_read's injected
+            # fetcher — the SAME SSRF floor and shield as a direct read — so an
+            # OSINT lookup can never reach a private/metadata host either.
+            "osint_geo":          lambda a: self._tool_simple(
+                lambda: tool_osint_geo(
+                    a.get("query", a.get("target", a.get("q", a.get("ip", "")))),
+                    a.get("mode", a.get("kind", "ip")),
+                    _safe_int(a.get("limit", 3), 3))),
+            "osint_dorks":        lambda a: self._tool_simple(
+                lambda: tool_osint_dorks(
+                    a.get("target", a.get("domain", a.get("query", ""))),
+                    a.get("kind", a.get("type", "subdomains")),
+                    a.get("engines", a.get("engine", "google,bing")))),
+            "osint_domain":       lambda a: self._tool_simple(
+                lambda: tool_osint_domain(
+                    a.get("target", a.get("domain", a.get("host", ""))),
+                    a.get("include_ct", True) not in (False, "false", "0", 0, None))),
+            "osint_user":         lambda a: self._tool_simple(
+                lambda: tool_osint_user(
+                    a.get("username", a.get("handle", a.get("user", ""))),
+                    a.get("sites", a.get("site", "")),
+                    _safe_int(a.get("max_checks", 12), 12))),
+            "osint_breach":       lambda a: self._tool_simple(
+                lambda: tool_osint_breach(
+                    a.get("secret", a.get("password", a.get("value", ""))))),
+            # ── INTEL: fusion graph + artefact analysers ──
+            "intel_link":         lambda a: self._tool_simple(
+                lambda: tool_intel_link(
+                    a.get("entity", a.get("id", a.get("value", ""))),
+                    a.get("kind", a.get("type", "")),
+                    a.get("source", a.get("url", "")),
+                    a.get("attrs"), a.get("tags", a.get("tag")),
+                    a.get("engagement", "default"))),
+            "intel_relate":       lambda a: self._tool_simple(
+                lambda: tool_intel_relate(
+                    a.get("a", a.get("from", a.get("src", ""))),
+                    a.get("b", a.get("to", a.get("dst", ""))),
+                    a.get("kind", a.get("type", "related")),
+                    a.get("source", a.get("url", "")), a.get("note", ""),
+                    a.get("engagement", "default"))),
+            "intel_pivot":        lambda a: self._tool_simple(
+                lambda: tool_intel_pivot(
+                    a.get("entity", a.get("id", a.get("value", ""))),
+                    a.get("engagement", "default"),
+                    _safe_int(a.get("depth", 1), 1),
+                    _safe_int(a.get("limit", 200), 200))),
+            "intel_graph":        lambda a: self._tool_simple(
+                lambda: tool_intel_graph(
+                    a.get("kind", a.get("type", "")),
+                    _safe_int(a.get("limit", 400), 400),
+                    a.get("engagement", "default"))),
+            "intel_enrich":       lambda a: self._tool_simple(
+                lambda: tool_intel_enrich(
+                    a.get("entity", a.get("target", a.get("query", ""))),
+                    a.get("include_ct", True) not in (False, "false", "0", 0, None),
+                    a.get("engagement", "default"))),
+            "intel_html":         lambda a: self._tool_simple(
+                lambda: tool_intel_html(
+                    a.get("html", a.get("content", a.get("text", ""))),
+                    a.get("url", a.get("source", "")),
+                    _safe_int(a.get("limit", 60), 60))),
+            "intel_headers":      lambda a: self._tool_simple(
+                lambda: tool_intel_headers(
+                    a.get("raw", a.get("headers", a.get("text", ""))))),
+            "intel_js":           lambda a: self._tool_simple(
+                lambda: tool_intel_js(
+                    a.get("src", a.get("source", a.get("text", a.get("code", "")))),
+                    a.get("url", a.get("source_url", "")),
+                    _safe_int(a.get("limit", 80), 80))),
+            "intel_whois":        lambda a: self._tool_simple(
+                lambda: tool_intel_whois(
+                    a.get("text", a.get("raw", a.get("whois", ""))))),
+            "intel_nmap":         lambda a: self._tool_simple(
+                lambda: tool_intel_nmap(
+                    a.get("xml", a.get("raw", a.get("text", ""))))),
+            "intel_cert":         lambda a: self._tool_simple(
+                lambda: tool_intel_cert(
+                    a.get("pem", a.get("cert", a.get("text", ""))),
+                    a.get("path", a.get("file", "")))),
+            "intel_subdomains":   lambda a: self._tool_simple(
+                lambda: tool_intel_subdomains(
+                    a.get("domain", a.get("target", a.get("host", ""))),
+                    a.get("candidates", a.get("wordlist", a.get("names"))),
+                    _safe_int(a.get("limit", 200), 200))),
+            "intel_timeline":     lambda a: self._tool_simple(
+                lambda: tool_intel_timeline(
+                    a.get("events", a.get("items")),
+                    a.get("engagement", "default"))),
+            "intel_export":       lambda a: self._tool_simple(
+                lambda: tool_intel_export(
+                    a.get("fmt", a.get("format", "json")),
+                    a.get("out_path", a.get("path", "")),
+                    a.get("engagement", "default"))),
+            "intel_stats":        lambda a: self._tool_simple(
+                lambda: tool_intel_stats(a.get("engagement", "default"))),
+            # ── LIVE: keyless global feeds (the God's-Eye layer) ──
+            "live_flights":       lambda a: self._tool_simple(
+                lambda: tool_live_flights(
+                    a.get("lat", 0), a.get("lon", 0),
+                    _safe_int(a.get("radius_nm", 40), 40),
+                    _safe_int(a.get("limit", 200), 200))),
+            "live_military":      lambda a: self._tool_simple(
+                lambda: tool_live_military(_safe_int(a.get("limit", 200), 200))),
+            "live_satellites":    lambda a: self._tool_simple(
+                lambda: tool_live_satellites(
+                    a.get("group", "stations"),
+                    _safe_int(a.get("limit", 100), 100),
+                    a.get("with_position", True) not in (False, "false", "0", 0, None))),
+            "live_quakes":        lambda a: self._tool_simple(
+                lambda: tool_live_quakes(
+                    float(a.get("min_mag", 2.5) or 2.5),
+                    a.get("window", "day"),
+                    _safe_int(a.get("limit", 200), 200))),
+            "live_fires":         lambda a: self._tool_simple(
+                lambda: tool_live_fires(
+                    _safe_int(a.get("days", 1), 1),
+                    _safe_int(a.get("limit", 200), 200),
+                    a.get("firms_key", ""))),
+            "live_radio":         lambda a: self._tool_simple(
+                lambda: tool_live_radio(
+                    a.get("country", ""), a.get("tag", ""),
+                    _safe_int(a.get("limit", 60), 60))),
+            "live_cameras":       lambda a: self._tool_simple(
+                lambda: tool_live_cameras(
+                    a.get("region", ""), _safe_int(a.get("limit", 100), 100))),
+            "live_weather":       lambda a: self._tool_simple(
+                lambda: tool_live_weather(
+                    a.get("lat", 0), a.get("lon", 0),
+                    _safe_int(a.get("days", 3), 3))),
+            "live_launches":      lambda a: self._tool_simple(
+                lambda: tool_live_launches(
+                    _safe_int(a.get("limit", 20), 20),
+                    a.get("upcoming", True) not in (False, "false", "0", 0, None))),
+            "live_gdacs":         lambda a: self._tool_simple(
+                lambda: tool_live_gdacs(
+                    a.get("levels", "Green;Orange;Red"),
+                    _safe_int(a.get("limit", 150), 150))),
+            "live_iss":           lambda a: self._tool_simple(
+                lambda: tool_live_iss()),
+            "live_radar":         lambda a: self._tool_simple(
+                lambda: tool_live_radar()),
+            "live_alerts":        lambda a: self._tool_simple(
+                lambda: tool_live_alerts(
+                    a.get("area", "CA"), _safe_int(a.get("limit", 120), 120))),
+            "live_fold":          lambda a: self._tool_simple(
+                lambda: tool_live_fold(
+                    a.get("record", a.get("feed", a.get("result"))),
+                    a.get("engagement", "default"), a.get("source", ""))),
         }
         # Merge sidecar tools (memory_*, skill_list, skill_run).  Returns an
         # empty dict unless the matching feature is enabled, so stock Basilisk is
@@ -18953,9 +19340,7 @@ class MainWindow(Adw.ApplicationWindow):
         UNLEASHED (autonomous) mode: the gate holds — TRUSTED sources fetch
         immediately; any OTHER public host is held outside the autonomous loop and
         needs a one-tap Allow, so a compromised page can't redirect a relentless
-        run to an unvetted host on its own. The operator can lift that per-domain
-        step for the whole session in one tap (self._web_allow_all_public): then
-        any PUBLIC host fetches directly, and only the SSRF floor below remains.
+        run to an unvetted host on its own.
 
         Either mode: internal / private / metadata hosts are refused by
         tool_web_read regardless (SSRF floor — no approval and no session
@@ -19061,8 +19446,7 @@ class MainWindow(Adw.ApplicationWindow):
         autonomous loop now fetches any PUBLIC host without asking each time.
         The SSRF floor (internal / private / metadata / cloud-metadata) is
         untouched — those stay hard-refused on every request and redirect hop,
-        in both modes, with no override. Marks pending community requests
-        granted and nudges the agent to retry the ones it was blocked on."""
+        in both modes, with no override."""
         self._web_allow_all_public = True
         pending_urls = []
         for n in self._notifications:
@@ -20537,6 +20921,35 @@ class MainWindow(Adw.ApplicationWindow):
         except Exception:
             pass
         dlg.present(self)
+
+    def _open_liveboard(self):
+        """Open the live God's-Eye dashboard: a global map with the keyless
+        live feeds (flights, satellites, quakes, fires, cameras, …) overlaid."""
+        try:
+            from basilisk_ext.liveboard import open_liveboard
+            win = open_liveboard(self)
+            if win is None:
+                self._show_toast("Live board needs GTK4 + WebKitGTK 6.0.", timeout=4)
+                return
+            self._liveboard_win = win
+        except Exception as e:                                  # noqa: BLE001
+            log(f"liveboard failed: {e}")
+            self._show_toast(f"Live board failed: {e}", timeout=4)
+
+    def _open_netboard(self):
+        """Open the network board: every device on the local network this
+        machine is connected to, with a live rescan and a per-device card."""
+        try:
+            from basilisk_ext.netboard import open_netboard
+            win = open_netboard(self)
+            if win is None:
+                self._show_toast("Network board needs GTK4 + WebKitGTK 6.0.",
+                                 timeout=4)
+                return
+            self._netboard_win = win
+        except Exception as e:                                  # noqa: BLE001
+            log(f"netboard failed: {e}")
+            self._show_toast(f"Network board failed: {e}", timeout=4)
 
     def _open_about(self):
         about = Adw.AboutDialog()
