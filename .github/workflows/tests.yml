@@ -1,0 +1,49 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  suite:
+    name: stdlib test suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The engine is stdlib-only by design — no pytest, no pip install, no
+      # network. Each tests/test_*.py prints its own pass/fail and exits
+      # non-zero on failure; we run them side by side and fail the job if any
+      # one of them does.
+      - name: Check the version is consistent across all files
+        run: bash tools/bump.sh --check
+
+      - name: Run tests/test_*.py
+        run: |
+          set -u
+          fail=0
+          total=0
+          for f in tests/test_*.py; do
+            total=$((total + 1))
+            echo "::group::$f"
+            if python3 "$f"; then
+              echo "ok: $f"
+            else
+              echo "::error file=$f::test file failed"
+              fail=1
+            fi
+            echo "::endgroup::"
+          done
+          echo "ran $total test files"
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::one or more test files failed"
+            exit 1
+          fi
