@@ -60,13 +60,13 @@ An auditable `PKGBUILD` lives in `packaging/` and runs the whole test suite as i
 **Or the script**, which detects your distro *and* your privilege-escalation tool (root → nothing, else `sudo`, else `doas`), parse-checks every file before it touches disk, backs up your chat history, and updates in place on the same command:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/the-priest/priestsbasiliskbeta/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/the-priest/PriestsBasilisk/main/install.sh | bash
 ```
 
 Or clone, read, then run — the honest path:
 
 ```bash
-git clone https://github.com/the-priest/priestsbasiliskbeta.git basilisk
+git clone https://github.com/the-priest/PriestsBasilisk.git basilisk
 ```
 ```bash
 cd basilisk && less install.sh
@@ -74,6 +74,14 @@ cd basilisk && less install.sh
 ```bash
 ./install.sh
 ```
+
+**Stable or beta — same command, same place.** The line above installs the stable release. For the bleeding edge, point the same installer at the beta repo:
+
+```bash
+BASILISK_REPO=the-priest/priestsbasiliskbeta curl -fsSL https://raw.githubusercontent.com/the-priest/priestsbasiliskbeta/main/install.sh | bash
+```
+
+Both channels install into `~/.local/share/basilisk`, so whichever you run **last** is the one you get — flip between them freely to test. Your chat history is backed up on every run.
 
 **GTK stack**, if you are installing from source (PyGObject ships source-only and compiles against your headers, so install it first):
 
@@ -354,7 +362,7 @@ If it earns its place in your kit, star the repo and tell someone who would use 
 
 <br/><br/>
 
-<a href="https://github.com/the-priest/priestsbasiliskbeta"><img src="https://img.shields.io/badge/★%20Star%20the%20repo-e11d2b?style=for-the-badge&labelColor=08090b" alt="Star the repo"></a>
+<a href="https://github.com/the-priest/PriestsBasilisk"><img src="https://img.shields.io/badge/★%20Star%20the%20repo-e11d2b?style=for-the-badge&labelColor=08090b" alt="Star the repo"></a>
 <a href="#-install"><img src="https://img.shields.io/badge/Install%20in%20one%20line-7d121b?style=for-the-badge&labelColor=08090b" alt="Install"></a>
 
 <img src="https://capsule-render.vercel.app/api?type=waving&color=0:08090b,50:4a0a11,100:e11d2b&height=130&section=footer&text=prove%20everything&fontColor=ffffff&fontSize=28&fontAlignY=72&animation=twinkling" width="100%" alt="prove everything"/>

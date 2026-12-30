@@ -47,7 +47,7 @@
 #   GROQ_API_KEY=gsk_...       ./install.sh    # preset STT key, no prompt
 #
 # One-liner install from GitHub:
-#   curl -fsSL https://raw.githubusercontent.com/the-priest/priestsbasiliskbeta/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/the-priest/PriestsBasilisk/main/install.sh | bash
 #
 
 set -eo pipefail   # NOTE: no -u — curl|bash leaves BASH_SOURCE empty
@@ -187,17 +187,21 @@ LIVEBOARD_FILES=(leaflet.js leaflet.css images/layers.png images/layers-2x.png \
 EXT_FILES=(__init__.py bench.py browser.py codescan.py engage.py exploits.py extman.py foresight.py headroom.py intel.py live.py \
            liveboard.py mcp.py memory.py netboard.py netwatch.py oracle.py osint.py juiceshop.py pentest.py reach.py research.py \
            sandbox.py skills.py tasks.py verify.py webshield.py worker.py xbow.py zdayfind.py workspace.py recall.py unblock.py)
-# THE BETA REPO'S INSTALLER MUST DEFAULT TO THE BETA REPO.
-# This file lives in priestsbasiliskbeta and defaulted to PriestsBasilisk — the
-# STABLE repo — so running it from a beta checkout silently fetched stable and
-# installed it over the beta:
+# EACH INSTALLER DEFAULTS TO THE REPO IT SHIPS IN.
+# This copy lives in the STABLE repo (the-priest/PriestsBasilisk), so it
+# defaults there. The beta repo ships the same installer defaulted to
+# priestsbasiliskbeta. Both channels install into the SAME place
+# (~/.local/share/basilisk), so whichever one you run LAST is the one you end
+# up with — install stable, try beta, drop back to stable, all with the same
+# one-liner pointed at the other repo.
 #
-#     [+] updating Basilisk 1.2.3.0 → 1.2.2.0
-#
-# i.e. a DOWNGRADE, reported as an update, which also overwrote every local
-# change in ~/.local/share/basilisk. Pointing it at its own repo is the fix;
-# BASILISK_REPO still overrides for anyone who wants stable on purpose.
-GITHUB_REPO="${BASILISK_REPO:-the-priest/priestsbasiliskbeta}"
+# Why this line matters: a copy that defaulted to the OTHER repo once silently
+# fetched and installed over the current one — reported as an update but
+# sometimes a DOWNGRADE, and it overwrote local changes in
+# ~/.local/share/basilisk. Defaulting to its own repo is the fix. To pull the
+# other channel on purpose, override it:
+#     BASILISK_REPO=the-priest/priestsbasiliskbeta ./install.sh   # get beta
+GITHUB_REPO="${BASILISK_REPO:-the-priest/PriestsBasilisk}"
 GITHUB_BRANCH="${BASILISK_BRANCH:-main}"
 
 # How to re-invoke this installer in the hints we print.  Under `curl|bash`
